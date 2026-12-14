@@ -1,12 +1,12 @@
 # Architecture
 
-`edge-llm-forge` turns modest hardware (Intel NUCs, mini-PCs, spare laptops, and Apple Silicon Macs) into a single, auto-tuned, OpenAI-compatible local AI cluster.
+`LocalFoundry` turns modest hardware (Intel NUCs, mini-PCs, spare laptops, and Apple Silicon Macs) into a single, auto-tuned, mobile-controlled local AI cluster for chat, remote coding, and content automation.
 
 ```mermaid
 flowchart LR
-  Mobile["Mobile Chat App\n(Android / iOS via Tailscale)"] --> Mesh
-  CLI["CLI / IDE / Blog Engine"] --> Mesh
-  Mesh["edge-llm-forge serve\n(OpenAI /v1 + SSE Streaming)"]
+  Mobile["Mobile PWA (/ui) & Chat Apps\n(Android / iOS via Tailscale)"] --> Mesh
+  CLI["CLI / IDE / Daily Pipelines"] --> Mesh
+  Mesh["localfoundry serve\n(OpenAI /v1 SSE + 5-Tab PWA + Code Explorer)"]
 
   Mesh -->|"Priority 1 (heavy)"| Mac["Apple Silicon Mac\n(Metal GPU, 14B / 30B MoE)"]
   Mesh -->|"Priority 2 (medium)"| NUC2["Linux NUC #2\n(Ubuntu 26.04, Tuned Ollama)"]

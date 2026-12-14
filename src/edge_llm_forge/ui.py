@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 MANIFEST_JSON = r"""{
-  "name": "edge-llm-forge",
-  "short_name": "EdgeForge",
+  "name": "LocalFoundry",
+  "short_name": "LocalFoundry",
   "start_url": "/ui",
   "display": "standalone",
   "background_color": "#090d1a",
@@ -21,7 +21,7 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <link rel="manifest" href="/manifest.json" />
-  <title>edge-llm-forge · Mobile AI Control</title>
+  <title>LocalFoundry · Mobile AI Cluster &amp; Dev Studio</title>
   <style>
     :root {
       color-scheme: dark;
@@ -177,10 +177,10 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
   <div class="wrap">
     <header>
       <div class="brand">
-        <div class="logo">EF</div>
+        <div class="logo">LF</div>
         <div>
-          <h1>edge-llm-forge</h1>
-          <div class="sub">Local AI Mesh &amp; Content Studio</div>
+          <h1>LocalFoundry</h1>
+          <div class="sub">Local AI Cluster · Chat · Code · Publish</div>
         </div>
       </div>
       <button class="sec sm" onclick="refreshAll()">Refresh</button>
@@ -219,7 +219,7 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
           <select id="chatModel" style="flex:1;"></select>
         </div>
         <div id="chatBox" class="chat-box">
-          <div class="msg bot"><div class="msg-meta">edge-llm-forge</div>Pick any model across your NUCs or Mac and send a message. Tokens stream live!</div>
+          <div class="msg bot"><div class="msg-meta">LocalFoundry</div>Pick any model across your NUCs or Mac and send a message. Tokens stream live!</div>
         </div>
         <div class="col" style="margin-top:0.5rem;">
           <textarea id="chatPrompt" placeholder="Ask anything (runs 100% locally on your NUCs)..."></textarea>

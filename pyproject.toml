@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "edge-llm-forge"
-version = "0.1.0"
-description = "Hardware-aware auto-tuner, benchmark suite, NUC bootstrapper, and sibling-OSS feedback loop for fast local AI on constrained hardware."
+name = "localfoundry"
+version = "0.2.0"
+description = "Turn spare Intel NUCs, mini-PCs, and Macs into a private, mobile-controlled local AI cluster for Chat, Coding & Automation."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -20,6 +20,7 @@ dev = [
 ]
 
 [project.scripts]
+localfoundry = "edge_llm_forge.cli:main"
 edge-llm-forge = "edge_llm_forge.cli:main"
 
 [tool.setuptools.packages.find]

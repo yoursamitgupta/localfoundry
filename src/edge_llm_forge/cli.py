@@ -152,7 +152,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             state = f"UP ({s.latency_ms}ms, models={s.models})" if s.healthy else f"DOWN ({s.error})"
             print(f"  - {s.name:<22} [{s.tier:<6}] p={s.priority}  {s.base_url} -> {state}")
         return 0
-    run_mesh_server(args.host or host, args.port or port, router)
+    projects_dir = Path(args.projects_dir).expanduser() if args.projects_dir else None
+    run_mesh_server(args.host or host, args.port or port, router, projects_dir=projects_dir)
     return 0
 
 
@@ -196,6 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_srv = sub.add_parser("serve", help="Run the multi-node OpenAI-compatible mesh router")
     p_srv.add_argument("--nodes-config", default="./config/nodes.yaml")
+    p_srv.add_argument("--projects-dir", default=None, help="Dedicated workspace dir for mobile Code tab (default: ~/projects)")
     p_srv.add_argument("--host", default=None)
     p_srv.add_argument("--port", type=int, default=None)
     p_srv.add_argument("--status-only", action="store_true", help="Probe fleet health and exit")

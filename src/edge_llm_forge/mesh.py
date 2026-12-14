@@ -23,6 +23,8 @@ from .feedback import FeedbackLoop, record_with_tokenmeter
 from .ui import MANIFEST_JSON, MOBILE_UI_HTML
 from .workspace import (
     CodeAgentController,
+    clone_github_repo,
+    create_project,
     git_status_and_diff,
     list_projects,
     list_tree,
@@ -606,10 +608,14 @@ def run_mesh_server(
     host: str,
     port: int,
     router: MeshRouter,
+    *,
+    projects_dir: Path | None = None,
 ) -> None:
     ws_root = router.workspace_dir or Path.home()
+    code_root = (projects_dir or (Path.home() / "projects")).expanduser()
+    code_root.mkdir(parents=True, exist_ok=True)
     pipeline = _PipelineController(ws_root)
-    code_agent = CodeAgentController(ws_root, mesh_base_url=f"http://127.0.0.1:{port}")
+    code_agent = CodeAgentController(code_root, mesh_base_url=f"http://127.0.0.1:{port}")
 
     class Handler(BaseHTTPRequestHandler):
         def _cors_headers(self) -> None:
@@ -658,7 +664,7 @@ def run_mesh_server(
                 self._send_json(200, pipeline.status())
                 return
             if self.path == "/api/code/projects":
-                self._send_json(200, {"projects": list_projects(ws_root)})
+                self._send_json(200, {"projects": list_projects(code_root), "root": str(code_root)})
                 return
             if self.path == "/api/code/status":
                 self._send_json(200, code_agent.status())
@@ -668,7 +674,7 @@ def run_mesh_server(
                 proj = (qs.get("project") or [""])[0]
                 rel = (qs.get("dir") or [""])[0]
                 try:
-                    self._send_json(200, {"entries": list_tree(ws_root, proj, rel)})
+                    self._send_json(200, {"entries": list_tree(code_root, proj, rel)})
                 except Exception as exc:  # noqa: BLE001
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -677,7 +683,7 @@ def run_mesh_server(
                 proj = (qs.get("project") or [""])[0]
                 rel = (qs.get("path") or [""])[0]
                 try:
-                    self._send_json(200, read_project_file(ws_root, proj, rel))
+                    self._send_json(200, read_project_file(code_root, proj, rel))
                 except Exception as exc:  # noqa: BLE001
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -685,7 +691,7 @@ def run_mesh_server(
                 qs = parse_qs(urlparse(self.path).query)
                 proj = (qs.get("project") or [""])[0]
                 try:
-                    self._send_json(200, git_status_and_diff(ws_root, proj))
+                    self._send_json(200, git_status_and_diff(code_root, proj))
                 except Exception as exc:  # noqa: BLE001
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -744,6 +750,18 @@ def run_mesh_server(
                 except Exception as exc:  # noqa: BLE001
                     self._send_json(500, {"ok": False, "detail": str(exc)})
                 return
+            if self.path == "/api/code/create":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                ok, msg = create_project(code_root, str(body.get("name") or ""))
+                self._send_json(201 if ok else 400, {"ok": ok, "message": msg})
+                return
+            if self.path == "/api/code/clone":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                ok, msg = clone_github_repo(code_root, str(body.get("github_url") or ""))
+                self._send_json(201 if ok else 400, {"ok": ok, "message": msg})
+                return
             if self.path == "/api/code/run":
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
@@ -759,7 +777,7 @@ def run_mesh_server(
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 try:
-                    self._send_json(200, run_project_tests(ws_root, str(body.get("project") or "").strip()))
+                    self._send_json(200, run_project_tests(code_root, str(body.get("project") or "").strip()))
                 except Exception as exc:  # noqa: BLE001
                     self._send_json(400, {"ok": False, "output": str(exc)})
                 return

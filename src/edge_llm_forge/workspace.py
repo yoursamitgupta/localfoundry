@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-
 from urllib.parse import urlparse
 
 import httpx
@@ -18,6 +18,7 @@ IGNORE_DIRS = {
     ".git", ".venv", "venv", "node_modules", "__pycache__",
     ".pytest_cache", "target", "dist", "build", ".next",
 }
+PROJECT_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
 
 def _safe_resolve(root: Path, rel: str = "") -> Path:
@@ -26,6 +27,50 @@ def _safe_resolve(root: Path, rel: str = "") -> Path:
     if target != root_res and root_res not in target.parents:
         raise ValueError("Path escapes workspace root.")
     return target
+
+
+def create_project(workspace_dir: Path, name: str) -> tuple[bool, str]:
+    """Create a clean git-initialized project inside workspace_dir."""
+    clean = name.strip()
+    if not PROJECT_NAME_RE.match(clean):
+        return False, "Project name must be 1-64 chars (letters, numbers, ., _, -)."
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+    proj_dir = _safe_resolve(workspace_dir, clean)
+    if proj_dir.exists():
+        return False, f"Project '{clean}' already exists."
+    proj_dir.mkdir(parents=True)
+    (proj_dir / "README.md").write_text(f"# {clean}\n\nCreated with LocalFoundry.\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(proj_dir), "init", "-b", "main"], capture_output=True, text=True, check=False)
+    return True, f"Created project '{clean}'."
+
+
+def clone_github_repo(workspace_dir: Path, github_url: str) -> tuple[bool, str]:
+    """Clone any public GitHub repository into workspace_dir."""
+    url = github_url.strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in {"https", "http"} or parsed.netloc.lower() != "github.com":
+        return False, "URL must be a GitHub URL like https://github.com/owner/repo"
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if len(parts) < 2:
+        return False, "URL must include owner and repo: https://github.com/owner/repo"
+    owner, repo = parts[0], parts[1].removesuffix(".git")
+    if not PROJECT_NAME_RE.match(repo):
+        return False, f"Invalid repo name: {repo}"
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+    dest = _safe_resolve(workspace_dir, repo)
+    if dest.exists():
+        return False, f"Folder '{repo}' already exists in projects workspace."
+    clean_url = f"https://github.com/{owner}/{repo}.git"
+    proc = subprocess.run(
+        ["git", "clone", "--depth", "1", clean_url, str(dest)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout).strip()[:300] or "git clone failed."
+    return True, f"Cloned '{owner}/{repo}' into projects/{repo}."
 
 
 def list_projects(workspace_dir: Path) -> list[dict[str, Any]]:

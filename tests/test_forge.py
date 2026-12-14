@@ -109,3 +109,15 @@ def test_workspace_explorer_blocks_traversal_and_reads_files(tmp_path: Path) -> 
 
     with pytest.raises(ValueError):
         read_project_file(tmp_path, "demo-app", "../../etc/passwd")
+
+
+def test_create_project_and_validation(tmp_path: Path) -> None:
+    from edge_llm_forge.workspace import create_project
+
+    ok, msg = create_project(tmp_path, "demo-service")
+    assert ok, msg
+    assert (tmp_path / "demo-service" / "README.md").is_file()
+    assert (tmp_path / "demo-service" / ".git").exists()
+
+    bad_ok, _ = create_project(tmp_path, "../escape")
+    assert not bad_ok

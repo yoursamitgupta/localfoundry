@@ -295,12 +295,20 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
           <button class="sec sm" onclick="loadCodeWorkspace()">Refresh</button>
         </h2>
         <div class="col">
+          <div class="row">
+            <input id="newProjName" placeholder="New project name (e.g. my-api)" style="flex:1;" />
+            <button class="sm" onclick="createNewProject()">+ New</button>
+          </div>
+          <div class="row">
+            <input id="cloneRepoUrl" placeholder="https://github.com/owner/repo" style="flex:1;" />
+            <button class="sec sm" onclick="cloneGithubProject()">Clone</button>
+          </div>
           <select id="codeProject" onchange="onProjectChange()"></select>
           <div class="row">
             <span id="codeBreadcrumb" class="sub" style="flex:1;">/</span>
             <button class="sec sm" onclick="treeUp()">↑ Up</button>
           </div>
-          <div id="codeTree" class="sub">Loading folders...</div>
+          <div id="codeTree" class="sub">Create a project or clone a GitHub repo above to begin.</div>
         </div>
       </div>
 
@@ -676,6 +684,51 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
     }
 
     let currentRelDir = '';
+
+    async function createNewProject() {
+      const inp = document.getElementById('newProjName');
+      const name = inp.value.trim();
+      if (!name) { showToast('Enter a project name'); return; }
+      try {
+        const res = await fetch('/api/code/create', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name })
+        });
+        const data = await res.json();
+        showToast(data.message || 'Done');
+        if (data.ok) {
+          inp.value = '';
+          await loadCodeWorkspace();
+          document.getElementById('codeProject').value = name;
+          await onProjectChange();
+        }
+      } catch (e) {
+        showToast('Error: ' + e);
+      }
+    }
+
+    async function cloneGithubProject() {
+      const inp = document.getElementById('cloneRepoUrl');
+      const github_url = inp.value.trim();
+      if (!github_url) { showToast('Paste a GitHub repo URL'); return; }
+      showToast('Cloning repo...');
+      try {
+        const res = await fetch('/api/code/clone', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ github_url })
+        });
+        const data = await res.json();
+        showToast(data.message || 'Done');
+        if (data.ok) {
+          inp.value = '';
+          await loadCodeWorkspace();
+        }
+      } catch (e) {
+        showToast('Clone error: ' + e);
+      }
+    }
 
     async function loadCodeWorkspace() {
       const sel = document.getElementById('codeProject');

@@ -72,3 +72,18 @@ def test_mesh_router_orders_by_tier_priority_and_model() -> None:
 
     router._model_cache["nuc-fast"] = (9999999999.0, ["qwen3:4b"])
     assert [n.name for n in router.ordered_candidates(requested_model="qwen3:4b")] == ["nuc-fast", "mac-heavy"]
+
+
+def test_mobile_ui_javascript_syntax_is_valid(tmp_path: Path) -> None:
+    import re
+    import shutil
+    import subprocess
+    from edge_llm_forge.ui import MOBILE_UI_HTML
+
+    match = re.search(r"<script>(.*?)</script>", MOBILE_UI_HTML, flags=re.DOTALL)
+    assert match is not None
+    if shutil.which("node"):
+        js_file = tmp_path / "ui.js"
+        js_file.write_text(match.group(1), encoding="utf-8")
+        proc = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"JS syntax error: {proc.stderr}"

@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,7 +20,7 @@ import httpx
 import yaml
 
 from .feedback import FeedbackLoop, record_with_tokenmeter
-from .ui import MOBILE_UI_HTML
+from .ui import MANIFEST_JSON, MOBILE_UI_HTML
 
 
 @dataclass
@@ -110,7 +111,10 @@ class MeshRouter:
             )
 
     def fleet_status(self) -> list[NodeStatus]:
-        return [self.probe_node(n) for n in self.nodes]
+        if not self.nodes:
+            return []
+        with ThreadPoolExecutor(max_workers=len(self.nodes)) as pool:
+            return list(pool.map(self.probe_node, self.nodes))
 
     def _refresh_model_cache_if_stale(self, ttl: float = 30.0) -> None:
         now = time.time()
@@ -447,6 +451,131 @@ class _PipelineController:
         return True, f"Started daily pipeline ({category or 'auto'})."
 
 
+def _add_custom_topic(
+    workspace_dir: Path | None,
+    *,
+    category: str,
+    title: str,
+    angle: str,
+    tags: list[str],
+) -> tuple[bool, str]:
+    ce_dir = _find_content_engine_dir(workspace_dir)
+    if not ce_dir:
+        return False, "local-content-engine directory not found on this node."
+    topics_file = ce_dir / "config" / "topics.yaml"
+    if not topics_file.is_file():
+        return False, f"topics.yaml not found at {topics_file}."
+
+    list_key = "tech_topics" if category == "tech" else "leadership_topics"
+    data = yaml.safe_load(topics_file.read_text(encoding="utf-8")) or {}
+    entries = list(data.get(list_key, []))
+    slug_id = "".join(c if c.isalnum() else "-" for c in title.lower()).strip("-")[:48] or f"topic-{int(time.time())}"
+    entries.insert(
+        0,
+        {
+            "id": slug_id,
+            "title": title,
+            "angle": angle,
+            "tags": tags[:4] if tags else [category],
+        },
+    )
+    data[list_key] = entries
+    topics_file.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return True, f"Saved topic '{title}' to {list_key}!"
+
+
+def _load_dotenv_file(env_path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    if not env_path.is_file():
+        return env
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+
+def _publish_saved_draft(workspace_dir: Path | None, *, slug: str, target: str) -> tuple[bool, str]:
+    ce_dir = _find_content_engine_dir(workspace_dir)
+    if not ce_dir:
+        return False, "local-content-engine not found on this node."
+    draft_dir = ce_dir / "drafts" / slug
+    md_file = draft_dir / "post.md"
+    if not md_file.is_file():
+        return False, f"Draft '{slug}' not found."
+
+    env = _load_dotenv_file(ce_dir / ".env")
+    meta: dict[str, Any] = {}
+    if (draft_dir / "meta.json").is_file():
+        meta = json.loads((draft_dir / "meta.json").read_text(encoding="utf-8"))
+    raw_md = md_file.read_text(encoding="utf-8")
+    body_md = raw_md.split("---\n", 2)[2].strip() if raw_md.startswith("---\n") and raw_md.count("---\n") >= 2 else raw_md
+    title = meta.get("title") or slug.replace("-", " ").title()
+    summary = meta.get("summary") or title[:150]
+    tags = meta.get("tags") or ["opensource", "localllm"]
+    canonical = meta.get("canonical_url") or ""
+
+    if target == "devto":
+        key = env.get("DEVTO_API_KEY", "")
+        if not key:
+            return False, "DEVTO_API_KEY not set in ~/local-content-engine/.env"
+        payload: dict[str, Any] = {
+            "article": {
+                "title": title,
+                "body_markdown": body_md,
+                "published": False,
+                "tags": tags[:4],
+                "description": summary,
+            }
+        }
+        if canonical:
+            payload["article"]["canonical_url"] = canonical
+        with httpx.Client(timeout=25.0) as client:
+            r = client.post(
+                "https://dev.to/api/articles",
+                json=payload,
+                headers={"api-key": key, "Content-Type": "application/json"},
+            )
+            r.raise_for_status()
+            return True, f"Created Dev.to draft: {r.json().get('url', 'https://dev.to/dashboard')}"
+
+    if target == "hashnode":
+        token = env.get("HASHNODE_TOKEN", "")
+        pub_id = env.get("HASHNODE_PUBLICATION_ID", "")
+        if not token or not pub_id:
+            return False, "HASHNODE_TOKEN or HASHNODE_PUBLICATION_ID not set in ~/local-content-engine/.env"
+        query = """
+        mutation CreateDraft($input: CreateDraftInput!) {
+          createDraft(input: $input) { draft { id title } }
+        }
+        """
+        variables = {
+            "input": {
+                "title": title,
+                "subtitle": summary,
+                "publicationId": pub_id,
+                "contentMarkdown": body_md,
+                "tags": [{"slug": t, "name": t} for t in tags[:4]],
+            }
+        }
+        with httpx.Client(timeout=25.0) as client:
+            r = client.post(
+                "https://gql.hashnode.com",
+                json={"query": query, "variables": variables},
+                headers={"Authorization": token, "Content-Type": "application/json"},
+            )
+            r.raise_for_status()
+            data = r.json()
+            if data.get("errors"):
+                return False, str(data["errors"])
+            did = data["data"]["createDraft"]["draft"]["id"]
+            return True, f"Created Hashnode draft: https://hashnode.com/draft/{did}"
+
+    return False, f"Unknown publish target: {target}"
+
+
 def run_mesh_server(
     host: str,
     port: int,
@@ -486,6 +615,14 @@ def run_mesh_server(
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path == "/manifest.json":
+                raw = MANIFEST_JSON.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path == "/api/drafts":
                 self._send_json(200, {"drafts": _list_recent_drafts(router.workspace_dir)})
                 return
@@ -516,6 +653,31 @@ def run_mesh_server(
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 ok, msg = pipeline.trigger(body.get("category"))
                 self._send_json(202 if ok else 409, {"ok": ok, "message": msg})
+                return
+            if self.path == "/api/topics":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                ok, msg = _add_custom_topic(
+                    router.workspace_dir,
+                    category=body.get("category", "tech"),
+                    title=str(body.get("title", "")).strip(),
+                    angle=str(body.get("angle", "")).strip(),
+                    tags=list(body.get("tags", [])),
+                )
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+                return
+            if self.path == "/api/drafts/publish":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                try:
+                    ok, detail = _publish_saved_draft(
+                        router.workspace_dir,
+                        slug=str(body.get("slug", "")).strip(),
+                        target=str(body.get("target", "")).strip(),
+                    )
+                    self._send_json(200 if ok else 400, {"ok": ok, "detail": detail})
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(500, {"ok": False, "detail": str(exc)})
                 return
             if self.path not in {"/v1/chat/completions", "/chat/completions"}:
                 self._send_json(404, {"error": "Not found"})

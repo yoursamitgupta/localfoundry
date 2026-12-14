@@ -217,14 +217,32 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
     <!-- TAB 3: PIPELINES -->
     <section id="tab-pipelines" class="tab-panel">
       <div class="card">
-        <h2>Run Daily Blog Pipeline <span id="pipeBadge" class="badge up">Idle</span></h2>
+        <h2>Generate Blog &amp; Social Draft <span id="pipeBadge" class="badge up">Idle</span></h2>
         <div class="col">
-          <select id="pipeCategory">
-            <option value="">Auto Rotation (OSS → Tech → Leadership)</option>
-            <option value="oss">OSS Project Spotlight</option>
-            <option value="tech">Tech Deep Dive</option>
-            <option value="leadership">Engineering Leadership</option>
+          <select id="pipeMode" onchange="togglePipeFields()">
+            <option value="topic">From Any Custom Topic</option>
+            <option value="github">From Any GitHub Repo URL</option>
+            <option value="queue">From Daily Queue (Auto / Tech / Leadership)</option>
           </select>
+
+          <div id="modeTopic" class="col">
+            <input id="runTopic" placeholder="Topic / Title (e.g., Designing Deterministic AI Guardrails)" />
+            <textarea id="runAngle" placeholder="Optional angle, key points, or takeaways..."></textarea>
+          </div>
+
+          <div id="modeGithub" class="col" style="display:none;">
+            <input id="runGithubUrl" placeholder="https://github.com/owner/repo" />
+            <div class="sub">Fetches README &amp; metadata live — no local clone needed.</div>
+          </div>
+
+          <div id="modeQueue" class="col" style="display:none;">
+            <select id="pipeCategory">
+              <option value="">Auto Rotation (Fallback-safe)</option>
+              <option value="tech">Tech Deep Dive Queue</option>
+              <option value="leadership">Leadership Queue</option>
+            </select>
+          </div>
+
           <button id="runBtn" onclick="triggerPipeline()">Generate Blog + Social Draft Now</button>
           <div id="pipeDetail" class="sub">Ready.</div>
         </div>
@@ -375,15 +393,38 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
       } catch {}
     }
 
+    function togglePipeFields() {
+      const m = document.getElementById('pipeMode').value;
+      document.getElementById('modeTopic').style.display = m === 'topic' ? 'flex' : 'none';
+      document.getElementById('modeGithub').style.display = m === 'github' ? 'flex' : 'none';
+      document.getElementById('modeQueue').style.display = m === 'queue' ? 'flex' : 'none';
+    }
+
     async function triggerPipeline() {
-      const cat = document.getElementById('pipeCategory').value;
+      const mode = document.getElementById('pipeMode').value;
+      const payload = {};
+      if (mode === 'topic') {
+        const topic = document.getElementById('runTopic').value.trim();
+        const angle = document.getElementById('runAngle').value.trim();
+        if (!topic) { showToast('Enter a topic first'); return; }
+        payload.topic = topic;
+        if (angle) payload.angle = angle;
+      } else if (mode === 'github') {
+        const url = document.getElementById('runGithubUrl').value.trim();
+        if (!url) { showToast('Paste a GitHub repo URL first'); return; }
+        payload.github_url = url;
+      } else {
+        const cat = document.getElementById('pipeCategory').value;
+        if (cat) payload.category = cat;
+      }
+
       const btn = document.getElementById('runBtn');
       btn.disabled = true;
       try {
         const res = await fetch('/api/pipeline/run', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ category: cat || null })
+          body: JSON.stringify(payload)
         });
         const data = await res.json();
         showToast(data.message || 'Started');

@@ -410,9 +410,18 @@ class _PipelineController:
                 "last_message": self.last_message,
             }
 
-    def trigger(self, category: str | None = None) -> tuple[bool, str]:
+    def trigger(
+        self,
+        category: str | None = None,
+        *,
+        github_url: str | None = None,
+        topic: str | None = None,
+        angle: str | None = None,
+    ) -> tuple[bool, str]:
         if category not in {None, "", "oss", "tech", "leadership"}:
             return False, "Invalid category. Allowed: oss, tech, leadership."
+        if github_url and not github_url.startswith(("https://github.com/", "http://github.com/")):
+            return False, "GitHub URL must start with https://github.com/owner/repo"
         ce_dir = _find_content_engine_dir(self.workspace_dir)
         if not ce_dir:
             return False, "local-content-engine directory not found on this node."
@@ -420,15 +429,24 @@ class _PipelineController:
         if not exe.is_file():
             return False, f"content-engine CLI not found at {exe}."
 
+        label = github_url or topic or category or "auto"
         with self._lock:
             if self.running:
                 return False, "Pipeline is already running."
             self.running = True
             self.started_at = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
-            self.last_message = f"Running content-engine ({category or 'auto'})..."
+            self.last_message = f"Running content-engine ({label})..."
 
         cmd = [str(exe), "run"]
-        if category:
+        if github_url:
+            cmd.extend(["--github-url", github_url])
+        elif topic:
+            cmd.extend(["--topic", topic])
+            if angle:
+                cmd.extend(["--angle", angle])
+            if category:
+                cmd.extend(["--category", category])
+        elif category:
             cmd.extend(["--category", category])
 
         def _worker() -> None:
@@ -448,7 +466,7 @@ class _PipelineController:
                     self.running = False
 
         threading.Thread(target=_worker, daemon=True).start()
-        return True, f"Started daily pipeline ({category or 'auto'})."
+        return True, f"Started pipeline ({label})."
 
 
 def _add_custom_topic(
@@ -651,7 +669,12 @@ def run_mesh_server(
             if self.path == "/api/pipeline/run":
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-                ok, msg = pipeline.trigger(body.get("category"))
+                ok, msg = pipeline.trigger(
+                    body.get("category"),
+                    github_url=(str(body.get("github_url") or "").strip() or None),
+                    topic=(str(body.get("topic") or "").strip() or None),
+                    angle=(str(body.get("angle") or "").strip() or None),
+                )
                 self._send_json(202 if ok else 409, {"ok": ok, "message": msg})
                 return
             if self.path == "/api/topics":

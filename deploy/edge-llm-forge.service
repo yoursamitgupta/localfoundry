@@ -1,0 +1,15 @@
+[Unit]
+Description=edge-llm-forge 24/7 Multi-Node OpenAI-Compatible Mesh Router
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__APP_DIR__
+ExecStart=__APP_DIR__/.venv/bin/edge-llm-forge serve --nodes-config __APP_DIR__/config/nodes-nuc2.yaml
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

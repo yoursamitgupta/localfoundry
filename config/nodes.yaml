@@ -1,0 +1,38 @@
+# Example multi-node local AI fleet configuration for `edge-llm-forge serve`
+# Copy to `config/nodes.local.yaml` and fill in your private Tailscale IPs.
+# Lower priority number = preferred first when healthy.
+server:
+  host: "0.0.0.0"
+  port: 8090
+
+nodes:
+  - name: "llm-smart-route"
+    provider: "openai"
+    base_url: "http://127.0.0.1:8788"
+    tier: "cache"
+    priority: 0
+    enabled: false          # Enable when running `llm-smart-route` semantic cache proxy
+
+  - name: "mac-apple-silicon"
+    provider: "ollama"
+    base_url: "http://100.64.0.10:11434"
+    tier: "heavy"
+    priority: 1
+    default_model: ""       # Auto-selects first installed model if empty
+    enabled: true
+
+  - name: "nuc-node-1"
+    provider: "ollama"
+    base_url: "http://127.0.0.1:11434"
+    tier: "medium"
+    priority: 2
+    default_model: "qwen2.5:3b"
+    enabled: true
+
+  - name: "nuc-node-2"
+    provider: "ollama"
+    base_url: "http://100.64.0.11:11434"
+    tier: "fast"
+    priority: 3
+    default_model: "qwen3:4b"
+    enabled: true

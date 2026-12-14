@@ -64,6 +64,13 @@ Run `edge-llm-forge serve` as a 24/7 `systemd` service on one always-on NUC (`de
    - **Streaming:** Enabled (`stream: true`)
 4. Refresh the model list — every model across **NUC #1, NUC #2, and your Mac (whenever awake)** appears in one dropdown, and each chat message automatically routes to the node hosting the selected model.
 
+### Built-In Mobile Control Dashboard (`/ui`)
+Open **`http://<NUC_TAILSCALE_IP>:8090/ui`** in Chrome/Safari on your phone (and tap **Add to Home Screen**) to:
+- View live UP/DOWN status, latency, and models across all cluster nodes
+- Trigger your daily content pipeline with one tap (Auto / OSS / Tech / Leadership)
+- Read & one-tap copy generated Blog Markdown, LinkedIn posts, and X threads
+- Stream test prompts directly against any model in your fleet
+
 ---
 
 ## Documentation & Trust

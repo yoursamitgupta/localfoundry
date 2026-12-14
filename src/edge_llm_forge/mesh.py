@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import threading
 import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -16,6 +19,7 @@ import httpx
 import yaml
 
 from .feedback import FeedbackLoop, record_with_tokenmeter
+from .ui import MOBILE_UI_HTML
 
 
 @dataclass
@@ -331,11 +335,125 @@ class MeshRouter:
         return node_to_use.name, _gen()
 
 
+def _find_content_engine_dir(workspace_dir: Path | None) -> Path | None:
+    candidates = []
+    if workspace_dir:
+        candidates.append(workspace_dir / "local-content-engine")
+    candidates.append(Path.home() / "local-content-engine")
+    for c in candidates:
+        if c.is_dir():
+            return c
+    return None
+
+
+def _list_recent_drafts(workspace_dir: Path | None, limit: int = 10) -> list[dict[str, Any]]:
+    ce_dir = _find_content_engine_dir(workspace_dir)
+    if not ce_dir:
+        return []
+    drafts_root = ce_dir / "drafts"
+    if not drafts_root.is_dir():
+        return []
+    dirs = sorted([p for p in drafts_root.iterdir() if p.is_dir()], key=lambda p: p.stat().st_mtime, reverse=True)
+    items: list[dict[str, Any]] = []
+    for d in dirs[:limit]:
+        meta: dict[str, Any] = {}
+        meta_file = d / "meta.json"
+        if meta_file.is_file():
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                meta = {}
+        post_md = (d / "post.md").read_text(encoding="utf-8", errors="ignore") if (d / "post.md").is_file() else ""
+        li_txt = (
+            (d / "social" / "linkedin.txt").read_text(encoding="utf-8", errors="ignore").strip()
+            if (d / "social" / "linkedin.txt").is_file()
+            else ""
+        )
+        x_txt = (
+            (d / "social" / "x.txt").read_text(encoding="utf-8", errors="ignore").strip()
+            if (d / "social" / "x.txt").is_file()
+            else ""
+        )
+        items.append(
+            {
+                "slug": d.name,
+                "title": meta.get("title", d.name),
+                "category": meta.get("category", ""),
+                "model_used": meta.get("model_used", ""),
+                "markdown": post_md,
+                "linkedin": li_txt,
+                "x": x_txt,
+            }
+        )
+    return items
+
+
+class _PipelineController:
+    def __init__(self, workspace_dir: Path | None) -> None:
+        self.workspace_dir = workspace_dir
+        self._lock = threading.Lock()
+        self.running = False
+        self.started_at: str | None = None
+        self.last_exit_code: int | None = None
+        self.last_message: str = "Ready to generate Blog + LinkedIn + X drafts."
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "running": self.running,
+                "started_at": self.started_at,
+                "last_exit_code": self.last_exit_code,
+                "last_message": self.last_message,
+            }
+
+    def trigger(self, category: str | None = None) -> tuple[bool, str]:
+        if category not in {None, "", "oss", "tech", "leadership"}:
+            return False, "Invalid category. Allowed: oss, tech, leadership."
+        ce_dir = _find_content_engine_dir(self.workspace_dir)
+        if not ce_dir:
+            return False, "local-content-engine directory not found on this node."
+        exe = ce_dir / ".venv" / "bin" / "content-engine"
+        if not exe.is_file():
+            return False, f"content-engine CLI not found at {exe}."
+
+        with self._lock:
+            if self.running:
+                return False, "Pipeline is already running."
+            self.running = True
+            self.started_at = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+            self.last_message = f"Running content-engine ({category or 'auto'})..."
+
+        cmd = [str(exe), "run"]
+        if category:
+            cmd.extend(["--category", category])
+
+        def _worker() -> None:
+            try:
+                proc = subprocess.run(cmd, cwd=str(ce_dir), capture_output=True, text=True, timeout=600, check=False)
+                tail = (proc.stdout or proc.stderr).strip().splitlines()[-3:]
+                msg = " | ".join(line.strip() for line in tail) if tail else f"Exited with code {proc.returncode}"
+                with self._lock:
+                    self.last_exit_code = proc.returncode
+                    self.last_message = msg[:300]
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    self.last_exit_code = 1
+                    self.last_message = f"Error: {exc}"
+            finally:
+                with self._lock:
+                    self.running = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True, f"Started daily pipeline ({category or 'auto'})."
+
+
 def run_mesh_server(
     host: str,
     port: int,
     router: MeshRouter,
 ) -> None:
+    pipeline = _PipelineController(router.workspace_dir)
+
     class Handler(BaseHTTPRequestHandler):
         def _cors_headers(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
@@ -360,6 +478,20 @@ def run_mesh_server(
             self.end_headers()
 
         def do_GET(self) -> None:  # noqa: N802
+            if self.path in {"/", "/ui", "/ui/"}:
+                raw = MOBILE_UI_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path == "/api/drafts":
+                self._send_json(200, {"drafts": _list_recent_drafts(router.workspace_dir)})
+                return
+            if self.path == "/api/pipeline/status":
+                self._send_json(200, pipeline.status())
+                return
             if self.path == "/health":
                 statuses = [asdict(s) for s in router.fleet_status()]
                 ok = any(s["healthy"] for s in statuses)
@@ -379,6 +511,12 @@ def run_mesh_server(
             self._send_json(404, {"error": "Not found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if self.path == "/api/pipeline/run":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                ok, msg = pipeline.trigger(body.get("category"))
+                self._send_json(202 if ok else 409, {"ok": ok, "message": msg})
+                return
             if self.path not in {"/v1/chat/completions", "/chat/completions"}:
                 self._send_json(404, {"error": "Not found"})
                 return

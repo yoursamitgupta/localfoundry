@@ -29,6 +29,7 @@ from .workspace import (
     list_projects,
     list_tree,
     read_project_file,
+    run_code_chat_turn,
     run_project_tests,
 )
 
@@ -761,6 +762,23 @@ def run_mesh_server(
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 ok, msg = clone_github_repo(code_root, str(body.get("github_url") or ""))
                 self._send_json(201 if ok else 400, {"ok": ok, "message": msg})
+                return
+            if self.path == "/api/code/chat":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                try:
+                    res = run_code_chat_turn(
+                        code_root,
+                        project=str(body.get("project") or "").strip(),
+                        mode=str(body.get("mode") or "discuss").strip(),
+                        model=str(body.get("model") or "qwen2.5-coder:7b").strip(),
+                        messages=list(body.get("messages") or []),
+                        target_file=str(body.get("target_file") or "").strip(),
+                        mesh_base_url=f"http://127.0.0.1:{port}",
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(400, {"ok": False, "error": str(exc)})
                 return
             if self.path == "/api/code/run":
                 length = int(self.headers.get("Content-Length", "0"))

@@ -121,3 +121,23 @@ def test_create_project_and_validation(tmp_path: Path) -> None:
 
     bad_ok, _ = create_project(tmp_path, "../escape")
     assert not bad_ok
+
+
+def test_apply_file_blocks_writes_safely_and_blocks_traversal(tmp_path: Path) -> None:
+    from edge_llm_forge.workspace import apply_file_blocks
+
+    llm_out = """Here is the new module:
+===FILE: app/hello.py===
+```python
+def greet(name: str) -> str:
+    return f"Hello, {name}"
+```
+===END_FILE===
+===FILE: ../../etc/evil.txt===
+nope
+===END_FILE===
+"""
+    written = apply_file_blocks(tmp_path, llm_out)
+    assert written == ["app/hello.py"]
+    assert 'return f"Hello, {name}"' in (tmp_path / "app" / "hello.py").read_text(encoding="utf-8")
+    assert not (tmp_path.parent.parent / "etc" / "evil.txt").exists()

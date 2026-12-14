@@ -321,16 +321,29 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h2>AI Coding Agent <span id="codeAgentBadge" class="badge up">Idle</span></h2>
-        <div class="col">
-          <select id="codeModel"></select>
-          <input id="codeTargetFile" placeholder="Optional file path (tap any file above to fill)" />
-          <textarea id="codePrompt" placeholder="Describe the feature, fix, or refactor to implement..."></textarea>
+        <h2>
+          Discuss &amp; Build Studio
           <div class="row">
-            <button id="codeRunBtn" style="flex:1;" onclick="runCodeAgent()">Run AI Coder</button>
-            <button class="sec" onclick="runProjectTests()">Run Tests</button>
+            <button class="sec sm" onclick="runProjectTests()">Run Tests</button>
+            <button class="sec sm" onclick="clearCodeChat()">Clear</button>
           </div>
-          <div id="codeAgentLog" class="code-view">Idle. Select a project and enter a coding task.</div>
+        </h2>
+        <div class="col">
+          <div class="row">
+            <select id="codeModel" style="flex:1;"></select>
+            <select id="codeMode" style="width:auto;">
+              <option value="discuss">💬 Discuss</option>
+              <option value="build">🛠️ Build &amp; Edit</option>
+            </select>
+          </div>
+          <input id="codeTargetFile" placeholder="Active file context (tap any file below to attach)" />
+          <div id="codeChatBox" class="chat-box">
+            <div class="msg bot">
+              <div class="msg-meta">LocalFoundry Coder</div>Switch between <strong>💬 Discuss</strong> (plan &amp; design) and <strong>🛠️ Build &amp; Edit</strong> (writes real files &amp; updates live git diff).
+            </div>
+          </div>
+          <textarea id="codePrompt" placeholder="Discuss architecture or ask me to build/edit files..."></textarea>
+          <button id="codeRunBtn" onclick="sendCodeChat()">Send to Coding Agent</button>
         </div>
       </div>
 
@@ -745,7 +758,6 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
           await loadTree(currentRelDir);
           await loadGitDiff();
         }
-        await loadCodeAgentStatus();
       } catch (e) {
         document.getElementById('codeTree').textContent = 'Error: ' + e;
       }
@@ -845,56 +857,88 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    async function loadCodeAgentStatus() {
-      try {
-        const res = await fetch('/api/code/status');
-        const st = await res.json();
-        const badge = document.getElementById('codeAgentBadge');
-        const btn = document.getElementById('codeRunBtn');
-        const log = document.getElementById('codeAgentLog');
-        if (st.running) {
-          badge.className = 'badge running';
-          badge.textContent = 'Coding...';
-          btn.disabled = true;
-        } else {
-          badge.className = st.last_exit_code && st.last_exit_code !== 0 ? 'badge down' : 'badge up';
-          badge.textContent = st.last_exit_code === 0 ? 'Done' : (st.last_exit_code === null ? 'Idle' : 'Error');
-          btn.disabled = false;
-        }
-        if (st.last_log) log.textContent = st.last_log;
-      } catch {}
+    const codeChatHistory = [];
+
+    function clearCodeChat() {
+      codeChatHistory.length = 0;
+      document.getElementById('codeChatBox').innerHTML =
+        '<div class="msg bot"><div class="msg-meta">LocalFoundry Coder</div>Thread cleared. Pick <strong>Discuss</strong> or <strong>Build &amp; Edit</strong> and start building.</div>';
     }
 
-    async function runCodeAgent() {
+    async function sendCodeChat() {
       const project = document.getElementById('codeProject').value;
       const model = document.getElementById('codeModel').value || 'qwen2.5-coder:7b';
+      const mode = document.getElementById('codeMode').value || 'discuss';
       const target_file = document.getElementById('codeTargetFile').value.trim();
-      const prompt = document.getElementById('codePrompt').value.trim();
-      if (!project || !prompt) {
-        showToast('Select a project and enter a coding prompt');
-        return;
-      }
-      document.getElementById('codeRunBtn').disabled = true;
+      const promptEl = document.getElementById('codePrompt');
+      const prompt = promptEl.value.trim();
+      if (!project) { showToast('Create or select a project first'); return; }
+      if (!prompt) { showToast('Type a message or build request'); return; }
+
+      const box = document.getElementById('codeChatBox');
+      const btn = document.getElementById('codeRunBtn');
+
+      codeChatHistory.push({ role: 'user', content: prompt });
+      const uDiv = document.createElement('div');
+      uDiv.className = 'msg user';
+      uDiv.textContent = (mode === 'build' ? '[BUILD] ' : '[DISCUSS] ') + prompt;
+      box.appendChild(uDiv);
+      promptEl.value = '';
+
+      const bDiv = document.createElement('div');
+      bDiv.className = 'msg bot';
+      const meta = document.createElement('div');
+      meta.className = 'msg-meta';
+      meta.textContent = (mode === 'build' ? 'Building' : 'Thinking') + ' on ' + model + '...';
+      const bodyEl = document.createElement('div');
+      bodyEl.textContent = '...';
+      bDiv.appendChild(meta);
+      bDiv.appendChild(bodyEl);
+      box.appendChild(bDiv);
+      box.scrollTop = box.scrollHeight;
+      btn.disabled = true;
+
       try {
-        const res = await fetch('/api/code/run', {
+        const res = await fetch('/api/code/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ project, model, target_file, prompt })
+          body: JSON.stringify({ project, mode, model, target_file, messages: codeChatHistory })
         });
         const data = await res.json();
-        showToast(data.message || 'Started');
-        await loadCodeAgentStatus();
+        if (!data.ok) throw new Error(data.error || 'Request failed');
+
+        meta.textContent = (data.node || 'mesh') + ' · ' + model + ' · ' + mode.toUpperCase();
+        bodyEl.textContent = data.reply || '';
+        codeChatHistory.push({ role: 'assistant', content: data.reply || '' });
+
+        if (data.files_written && data.files_written.length) {
+          const badgeRow = document.createElement('div');
+          badgeRow.style.marginTop = '0.5rem';
+          badgeRow.innerHTML = data.files_written
+            .map(f => `<span class="badge up" style="margin-right:0.3rem;">Wrote ${f}</span>`)
+            .join('');
+          bDiv.appendChild(badgeRow);
+          showToast('Updated ' + data.files_written.length + ' file(s)!');
+          await loadTree(currentRelDir);
+          await loadGitDiff();
+        }
+        box.scrollTop = box.scrollHeight;
       } catch (e) {
-        showToast('Error: ' + e);
-        document.getElementById('codeRunBtn').disabled = false;
+        bodyEl.textContent = 'Error: ' + e.message;
+      } finally {
+        btn.disabled = false;
       }
     }
 
     async function runProjectTests() {
       const project = document.getElementById('codeProject').value;
       if (!project) return;
-      const log = document.getElementById('codeAgentLog');
-      log.textContent = 'Running test suite for ' + project + '...';
+      const box = document.getElementById('codeChatBox');
+      const div = document.createElement('div');
+      div.className = 'msg bot';
+      div.innerHTML = '<div class="msg-meta">Test Runner</div>Running tests for ' + project + '...';
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
       try {
         const res = await fetch('/api/code/test', {
           method: 'POST',
@@ -902,10 +946,14 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
           body: JSON.stringify({ project })
         });
         const data = await res.json();
-        log.textContent = (data.ok ? '[PASS] ' : '[FAIL] ') + (data.output || '');
+        div.innerHTML = '<div class="msg-meta">Test Runner · ' + (data.ok ? 'PASS' : 'FAIL') + '</div>';
+        const pre = document.createElement('div');
+        pre.textContent = data.output || '';
+        div.appendChild(pre);
         showToast(data.ok ? 'Tests passed!' : 'Tests failed');
+        box.scrollTop = box.scrollHeight;
       } catch (e) {
-        log.textContent = 'Test error: ' + e;
+        div.textContent = 'Test error: ' + e;
       }
     }
 
@@ -913,11 +961,10 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
       loadFleet();
       loadPipelineStatus();
       loadDrafts();
-      loadCodeAgentStatus();
     }
 
     refreshAll();
-    setInterval(() => { loadPipelineStatus(); loadCodeAgentStatus(); }, 8000);
+    setInterval(loadPipelineStatus, 10000);
   </script>
 </body>
 </html>

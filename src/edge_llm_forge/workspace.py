@@ -284,3 +284,97 @@ class CodeAgentController:
 
         threading.Thread(target=_worker, daemon=True).start()
         return True, f"Code agent started on '{project}' ({model})."
+
+
+FILE_BLOCK_RE = re.compile(r"===\s*FILE:\s*([^\n=]+?)\s*===\s*\n(.*?)\n===\s*END_FILE\s*===", flags=re.DOTALL)
+
+
+def apply_file_blocks(proj_root: Path, llm_text: str) -> list[str]:
+    """Parse ===FILE: rel/path=== ... ===END_FILE=== blocks and write them safely inside proj_root."""
+    written: list[str] = []
+    for match in FILE_BLOCK_RE.finditer(llm_text):
+        rel = match.group(1).strip().lstrip("/")
+        content = match.group(2)
+        # Strip accidental outer markdown code fences if the local model added them
+        lines = content.splitlines()
+        if len(lines) >= 2 and lines[0].strip().startswith("```") and lines[-1].strip() == "```":
+            content = "\n".join(lines[1:-1])
+        try:
+            dest = _safe_resolve(proj_root, rel)
+        except ValueError:
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content.rstrip("\n") + "\n", encoding="utf-8")
+        written.append(str(dest.relative_to(proj_root.resolve())))
+    return written
+
+
+def run_code_chat_turn(
+    workspace_dir: Path,
+    *,
+    project: str,
+    mode: str,
+    model: str,
+    messages: list[dict[str, str]],
+    target_file: str = "",
+    mesh_base_url: str = "http://127.0.0.1:8090",
+) -> dict[str, Any]:
+    """Run one Discuss or Build turn with project context; in Build mode, apply file edits to disk."""
+    proj_root = _safe_resolve(workspace_dir, project)
+    if not proj_root.is_dir():
+        raise FileNotFoundError(f"Project not found: {project}")
+
+    tree_entries = list_tree(workspace_dir, project, "", max_items=60)
+    tree_summary = "\n".join(f"- {e['path']} ({e['type']})" for e in tree_entries) or "(empty project)"
+
+    file_ctx = ""
+    if target_file:
+        try:
+            finfo = read_project_file(workspace_dir, project, target_file, max_bytes=12000)
+            file_ctx = f"\nActive file `{target_file}`:\n```\n{finfo['content']}\n```\n"
+        except Exception:  # noqa: BLE001
+            file_ctx = ""
+
+    if mode == "build":
+        sys_prompt = (
+            f"You are an expert AI software engineer working inside project `{project}`.\n"
+            f"Top-level files:\n{tree_summary}\n{file_ctx}\n"
+            "When creating or modifying files, you MUST output each complete file using this exact format:\n"
+            "===FILE: relative/path/to/file.ext===\n"
+            "<full file content>\n"
+            "===END_FILE===\n"
+            "Briefly explain what you built before or after the file blocks."
+        )
+    else:
+        sys_prompt = (
+            f"You are a senior Principal Architect pair-programming inside project `{project}`.\n"
+            f"Top-level files:\n{tree_summary}\n{file_ctx}\n"
+            "Discuss architecture, trade-offs, and step-by-step plans concisely. Do NOT write files yet."
+        )
+
+    payload_msgs = [{"role": "system", "content": sys_prompt}] + messages[-12:]
+    with httpx.Client(base_url=mesh_base_url.rstrip("/"), timeout=300.0, trust_env=False) as client:
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": model or "qwen2.5-coder:7b",
+                "stream": False,
+                "messages": payload_msgs,
+                "temperature": 0.2 if mode == "build" else 0.5,
+            },
+        )
+        resp.raise_for_status()
+        node = resp.headers.get("x-forge-node", "mesh")
+        reply = resp.json()["choices"][0]["message"]["content"]
+
+    files_written = apply_file_blocks(proj_root, reply) if mode == "build" else []
+    diff_info = git_status_and_diff(workspace_dir, project) if files_written else None
+    return {
+        "ok": True,
+        "node": node,
+        "model": model,
+        "mode": mode,
+        "reply": reply,
+        "files_written": files_written,
+        "diff": diff_info,
+    }

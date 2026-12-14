@@ -134,10 +134,24 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
       position: fixed; bottom: 0; left: 0; right: 0;
       background: rgba(17,24,44,0.96); backdrop-filter: blur(10px);
       border-top: 1px solid var(--border);
-      display: grid; grid-template-columns: repeat(4, 1fr);
-      padding: 0.35rem 0.25rem calc(0.4rem + env(safe-area-inset-bottom));
+      display: grid; grid-template-columns: repeat(5, 1fr);
+      padding: 0.35rem 0.2rem calc(0.4rem + env(safe-area-inset-bottom));
       z-index: 50;
     }
+    .tree-item {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 0.45rem 0.55rem; border-radius: 8px; cursor: pointer;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem;
+    }
+    .tree-item:hover { background: var(--surface2); }
+    .code-view {
+      background: #080c17; border: 1px solid var(--border); border-radius: 10px;
+      padding: 0.7rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem; white-space: pre-wrap; overflow-x: auto; max-height: 260px; overflow-y: auto;
+    }
+    .diff-add { color: #4ade80; }
+    .diff-del { color: #f87171; }
+    .diff-hdr { color: #60a5fa; font-weight: 600; }
     .nav-btn {
       background: transparent; border: none; color: var(--muted);
       display: flex; flex-direction: column; align-items: center; gap: 0.15rem;
@@ -273,11 +287,57 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
         <div id="draftsList" class="sub">Loading drafts...</div>
       </div>
     </section>
+    <!-- TAB 5: CODE & LIVE DIFF -->
+    <section id="tab-code" class="tab-panel">
+      <div class="card">
+        <h2>
+          Workspace Explorer
+          <button class="sec sm" onclick="loadCodeWorkspace()">Refresh</button>
+        </h2>
+        <div class="col">
+          <select id="codeProject" onchange="onProjectChange()"></select>
+          <div class="row">
+            <span id="codeBreadcrumb" class="sub" style="flex:1;">/</span>
+            <button class="sec sm" onclick="treeUp()">↑ Up</button>
+          </div>
+          <div id="codeTree" class="sub">Loading folders...</div>
+        </div>
+      </div>
+
+      <div id="fileViewerCard" class="card" style="display:none;">
+        <h2>
+          <span id="fileViewerName">File</span>
+          <button class="sec sm" onclick="document.getElementById('fileViewerCard').style.display='none'">Close</button>
+        </h2>
+        <div id="fileViewerBody" class="code-view"></div>
+      </div>
+
+      <div class="card">
+        <h2>AI Coding Agent <span id="codeAgentBadge" class="badge up">Idle</span></h2>
+        <div class="col">
+          <select id="codeModel"></select>
+          <input id="codeTargetFile" placeholder="Optional file path (tap any file above to fill)" />
+          <textarea id="codePrompt" placeholder="Describe the feature, fix, or refactor to implement..."></textarea>
+          <div class="row">
+            <button id="codeRunBtn" style="flex:1;" onclick="runCodeAgent()">Run AI Coder</button>
+            <button class="sec" onclick="runProjectTests()">Run Tests</button>
+          </div>
+          <div id="codeAgentLog" class="code-view">Idle. Select a project and enter a coding task.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Live File Changes (git diff) <button class="sec sm" onclick="loadGitDiff()">Refresh Diff</button></h2>
+        <div id="gitStatusList" class="sub" style="margin-bottom:0.5rem;">Select a project to inspect changes.</div>
+        <div id="gitDiffView" class="code-view">(No diff loaded)</div>
+      </div>
+    </section>
   </div>
 
   <nav class="bottom-nav">
     <button class="nav-btn active" onclick="switchTab('fleet', this)"><span class="nav-ico">⚡</span>Fleet</button>
     <button class="nav-btn" onclick="switchTab('chat', this)"><span class="nav-ico">💬</span>Chat</button>
+    <button class="nav-btn" onclick="switchTab('code', this)"><span class="nav-ico">💻</span>Code</button>
     <button class="nav-btn" onclick="switchTab('pipelines', this)"><span class="nav-ico">⚙️</span>Pipelines</button>
     <button class="nav-btn" onclick="switchTab('publish', this)"><span class="nav-ico">🚀</span>Publish</button>
   </nav>
@@ -297,6 +357,7 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
       if (btn) btn.classList.add('active');
       if (name === 'publish') loadDrafts();
       if (name === 'pipelines') loadPipelineStatus();
+      if (name === 'code') loadCodeWorkspace();
     }
 
     function showToast(msg) {
@@ -367,6 +428,18 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
           ? models.map(m => `<option value="${m}">${m}</option>`).join('')
           : '<option value="auto">auto</option>';
         if (prev && models.includes(prev)) sel.value = prev;
+
+        const codeSel = document.getElementById('codeModel');
+        if (codeSel) {
+          const prevCode = codeSel.value;
+          codeSel.innerHTML = sel.innerHTML;
+          if (prevCode && models.includes(prevCode)) {
+            codeSel.value = prevCode;
+          } else {
+            const coder = models.find(m => m.includes('coder'));
+            if (coder) codeSel.value = coder;
+          }
+        }
       } catch (e) {
         list.textContent = 'Failed to load fleet: ' + e;
       }
@@ -602,14 +675,196 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    let currentRelDir = '';
+
+    async function loadCodeWorkspace() {
+      const sel = document.getElementById('codeProject');
+      try {
+        const res = await fetch('/api/code/projects');
+        const data = await res.json();
+        const projects = data.projects || [];
+        const prev = sel.value;
+        sel.innerHTML = projects.length
+          ? projects.map(p => `<option value="${p.name}">${p.name}${p.is_git ? ' (git)' : ''}</option>`).join('')
+          : '<option value="">No projects found</option>';
+        if (prev && projects.some(p => p.name === prev)) sel.value = prev;
+        if (sel.value) {
+          await loadTree(currentRelDir);
+          await loadGitDiff();
+        }
+        await loadCodeAgentStatus();
+      } catch (e) {
+        document.getElementById('codeTree').textContent = 'Error: ' + e;
+      }
+    }
+
+    async function onProjectChange() {
+      currentRelDir = '';
+      document.getElementById('codeTargetFile').value = '';
+      await loadTree('');
+      await loadGitDiff();
+    }
+
+    async function loadTree(relDir) {
+      const proj = document.getElementById('codeProject').value;
+      if (!proj) return;
+      currentRelDir = relDir || '';
+      document.getElementById('codeBreadcrumb').textContent = proj + '/' + currentRelDir;
+      const box = document.getElementById('codeTree');
+      try {
+        const url = '/api/code/tree?project=' + encodeURIComponent(proj) + '&dir=' + encodeURIComponent(currentRelDir);
+        const res = await fetch(url);
+        const data = await res.json();
+        const entries = data.entries || [];
+        if (!entries.length) {
+          box.textContent = '(Empty directory)';
+          return;
+        }
+        box.innerHTML = entries.map(e => {
+          const ico = e.type === 'dir' ? '📁' : '📄';
+          const action = e.type === 'dir'
+            ? `loadTree('${e.path.replace(/'/g, "\\'")}')`
+            : `openProjectFile('${e.path.replace(/'/g, "\\'")}')`;
+          const meta = e.type === 'dir' ? 'dir' : (e.size + ' B');
+          return `<div class="tree-item" onclick="${action}"><span>${ico} ${e.name}</span><span class="sub">${meta}</span></div>`;
+        }).join('');
+      } catch (e) {
+        box.textContent = 'Error loading tree: ' + e;
+      }
+    }
+
+    function treeUp() {
+      if (!currentRelDir) return;
+      const parts = currentRelDir.split('/').filter(Boolean);
+      parts.pop();
+      loadTree(parts.join('/'));
+    }
+
+    async function openProjectFile(relPath) {
+      const proj = document.getElementById('codeProject').value;
+      document.getElementById('codeTargetFile').value = relPath;
+      const card = document.getElementById('fileViewerCard');
+      const nameEl = document.getElementById('fileViewerName');
+      const bodyEl = document.getElementById('fileViewerBody');
+      nameEl.textContent = relPath;
+      bodyEl.textContent = 'Loading...';
+      card.style.display = 'block';
+      try {
+        const res = await fetch('/api/code/file?project=' + encodeURIComponent(proj) + '&path=' + encodeURIComponent(relPath));
+        const data = await res.json();
+        bodyEl.textContent = data.content || data.error || '';
+      } catch (e) {
+        bodyEl.textContent = 'Error: ' + e;
+      }
+    }
+
+    function renderColorDiff(diffText) {
+      return (diffText || '(No unstaged diff)').split('\n').map(ln => {
+        const esc = ln.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+        if (ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('@@') || ln.startsWith('diff --git')) {
+          return `<span class="diff-hdr">${esc}</span>`;
+        }
+        if (ln.startsWith('+')) return `<span class="diff-add">${esc}</span>`;
+        if (ln.startsWith('-')) return `<span class="diff-del">${esc}</span>`;
+        return esc;
+      }).join('\n');
+    }
+
+    async function loadGitDiff() {
+      const proj = document.getElementById('codeProject').value;
+      if (!proj) return;
+      const stEl = document.getElementById('gitStatusList');
+      const dfEl = document.getElementById('gitDiffView');
+      try {
+        const res = await fetch('/api/code/diff?project=' + encodeURIComponent(proj));
+        const data = await res.json();
+        if (!data.is_git) {
+          stEl.textContent = 'Not a git repository.';
+          dfEl.textContent = '(No git repo)';
+          return;
+        }
+        stEl.textContent = data.status && data.status.length
+          ? 'Modified files: ' + data.status.join(' · ')
+          : 'Working tree clean (no modified files).';
+        dfEl.innerHTML = renderColorDiff(data.diff);
+      } catch (e) {
+        stEl.textContent = 'Diff error: ' + e;
+      }
+    }
+
+    async function loadCodeAgentStatus() {
+      try {
+        const res = await fetch('/api/code/status');
+        const st = await res.json();
+        const badge = document.getElementById('codeAgentBadge');
+        const btn = document.getElementById('codeRunBtn');
+        const log = document.getElementById('codeAgentLog');
+        if (st.running) {
+          badge.className = 'badge running';
+          badge.textContent = 'Coding...';
+          btn.disabled = true;
+        } else {
+          badge.className = st.last_exit_code && st.last_exit_code !== 0 ? 'badge down' : 'badge up';
+          badge.textContent = st.last_exit_code === 0 ? 'Done' : (st.last_exit_code === null ? 'Idle' : 'Error');
+          btn.disabled = false;
+        }
+        if (st.last_log) log.textContent = st.last_log;
+      } catch {}
+    }
+
+    async function runCodeAgent() {
+      const project = document.getElementById('codeProject').value;
+      const model = document.getElementById('codeModel').value || 'qwen2.5-coder:7b';
+      const target_file = document.getElementById('codeTargetFile').value.trim();
+      const prompt = document.getElementById('codePrompt').value.trim();
+      if (!project || !prompt) {
+        showToast('Select a project and enter a coding prompt');
+        return;
+      }
+      document.getElementById('codeRunBtn').disabled = true;
+      try {
+        const res = await fetch('/api/code/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ project, model, target_file, prompt })
+        });
+        const data = await res.json();
+        showToast(data.message || 'Started');
+        await loadCodeAgentStatus();
+      } catch (e) {
+        showToast('Error: ' + e);
+        document.getElementById('codeRunBtn').disabled = false;
+      }
+    }
+
+    async function runProjectTests() {
+      const project = document.getElementById('codeProject').value;
+      if (!project) return;
+      const log = document.getElementById('codeAgentLog');
+      log.textContent = 'Running test suite for ' + project + '...';
+      try {
+        const res = await fetch('/api/code/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ project })
+        });
+        const data = await res.json();
+        log.textContent = (data.ok ? '[PASS] ' : '[FAIL] ') + (data.output || '');
+        showToast(data.ok ? 'Tests passed!' : 'Tests failed');
+      } catch (e) {
+        log.textContent = 'Test error: ' + e;
+      }
+    }
+
     function refreshAll() {
       loadFleet();
       loadPipelineStatus();
       loadDrafts();
+      loadCodeAgentStatus();
     }
 
     refreshAll();
-    setInterval(loadPipelineStatus, 10000);
+    setInterval(() => { loadPipelineStatus(); loadCodeAgentStatus(); }, 8000);
   </script>
 </body>
 </html>

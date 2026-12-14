@@ -87,3 +87,25 @@ def test_mobile_ui_javascript_syntax_is_valid(tmp_path: Path) -> None:
         js_file.write_text(match.group(1), encoding="utf-8")
         proc = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, f"JS syntax error: {proc.stderr}"
+
+
+def test_workspace_explorer_blocks_traversal_and_reads_files(tmp_path: Path) -> None:
+    import pytest
+    from edge_llm_forge.workspace import list_projects, list_tree, read_project_file
+
+    proj = tmp_path / "demo-app"
+    (proj / "src").mkdir(parents=True)
+    (proj / "src" / "main.py").write_text("print('hi')\n", encoding="utf-8")
+
+    projs = list_projects(tmp_path)
+    assert any(p["name"] == "demo-app" for p in projs)
+
+    entries = list_tree(tmp_path, "demo-app")
+    assert entries[0]["name"] == "src"
+    assert entries[0]["type"] == "dir"
+
+    f = read_project_file(tmp_path, "demo-app", "src/main.py")
+    assert "print('hi')" in f["content"]
+
+    with pytest.raises(ValueError):
+        read_project_file(tmp_path, "demo-app", "../../etc/passwd")

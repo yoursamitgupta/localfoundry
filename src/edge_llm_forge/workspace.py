@@ -1,0 +1,241 @@
+"""Safe workspace explorer, git diff viewer, test runner, and local AI coding agent controller."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from urllib.parse import urlparse
+
+import httpx
+
+IGNORE_DIRS = {
+    ".git", ".venv", "venv", "node_modules", "__pycache__",
+    ".pytest_cache", "target", "dist", "build", ".next",
+}
+
+
+def _safe_resolve(root: Path, rel: str = "") -> Path:
+    root_res = root.resolve()
+    target = (root_res / rel.lstrip("/")).resolve()
+    if target != root_res and root_res not in target.parents:
+        raise ValueError("Path escapes workspace root.")
+    return target
+
+
+def list_projects(workspace_dir: Path) -> list[dict[str, Any]]:
+    """List top-level project folders inside the workspace."""
+    if not workspace_dir.is_dir():
+        return []
+    projects: list[dict[str, Any]] = []
+    for child in sorted(workspace_dir.iterdir(), key=lambda p: p.name.lower()):
+        if not child.is_dir() or child.name.startswith(".") or child.name in IGNORE_DIRS:
+            continue
+        projects.append(
+            {
+                "name": child.name,
+                "is_git": (child / ".git").exists(),
+            }
+        )
+    return projects
+
+
+def list_tree(workspace_dir: Path, project: str, rel_dir: str = "", max_items: int = 200) -> list[dict[str, Any]]:
+    """Return folder/file entries inside a project (safe against path traversal)."""
+    proj_root = _safe_resolve(workspace_dir, project)
+    target = _safe_resolve(proj_root, rel_dir)
+    if not target.is_dir():
+        raise FileNotFoundError(f"Directory not found: {project}/{rel_dir}")
+
+    items: list[dict[str, Any]] = []
+    entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+    for p in entries:
+        if p.name in IGNORE_DIRS or (p.name.startswith(".") and p.name not in {".env.example", ".gitignore"}):
+            continue
+        rel = str(p.relative_to(proj_root))
+        items.append(
+            {
+                "name": p.name,
+                "path": rel,
+                "type": "dir" if p.is_dir() else "file",
+                "size": p.stat().st_size if p.is_file() else 0,
+            }
+        )
+        if len(items) >= max_items:
+            break
+    return items
+
+
+def read_project_file(workspace_dir: Path, project: str, rel_file: str, max_bytes: int = 40000) -> dict[str, Any]:
+    proj_root = _safe_resolve(workspace_dir, project)
+    target = _safe_resolve(proj_root, rel_file)
+    if not target.is_file():
+        raise FileNotFoundError(f"File not found: {project}/{rel_file}")
+    raw = target.read_bytes()[:max_bytes]
+    content = raw.decode("utf-8", errors="replace")
+    return {
+        "path": str(target.relative_to(proj_root)),
+        "size": target.stat().st_size,
+        "truncated": target.stat().st_size > max_bytes,
+        "content": content,
+    }
+
+
+def git_status_and_diff(workspace_dir: Path, project: str) -> dict[str, Any]:
+    proj_root = _safe_resolve(workspace_dir, project)
+    if not (proj_root / ".git").exists():
+        return {"is_git": False, "status": [], "diff": "Not a git repository."}
+
+    st = subprocess.run(
+        ["git", "-C", str(proj_root), "status", "--short"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    df = subprocess.run(
+        ["git", "-C", str(proj_root), "diff", "--no-color"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    status_lines = [ln for ln in st.stdout.splitlines() if ln.strip()]
+    diff_text = df.stdout[:30000] if df.stdout else "(No unstaged diff)"
+    return {
+        "is_git": True,
+        "status": status_lines,
+        "diff": diff_text,
+    }
+
+
+def run_project_tests(workspace_dir: Path, project: str) -> dict[str, Any]:
+    proj_root = _safe_resolve(workspace_dir, project)
+    if (proj_root / ".venv" / "bin" / "pytest").is_file():
+        cmd = [str(proj_root / ".venv" / "bin" / "pytest"), "-v"]
+    elif (proj_root / "pytest.ini").is_file() or (proj_root / "pyproject.toml").is_file():
+        cmd = ["python3", "-m", "pytest", "-v"]
+    elif (proj_root / "package.json").is_file():
+        cmd = ["npm", "test"]
+    elif (proj_root / "Cargo.toml").is_file():
+        cmd = ["cargo", "test"]
+    else:
+        return {"ok": False, "exit_code": 1, "output": "No recognized test runner (pytest/npm/cargo) found."}
+
+    proc = subprocess.run(cmd, cwd=str(proj_root), capture_output=True, text=True, timeout=180, check=False)
+    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-12000:]
+    return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "output": out}
+
+
+class CodeAgentController:
+    """Runs autonomous coding edits via local mesh LLM (aider if installed, else built-in file editor)."""
+
+    def __init__(self, workspace_dir: Path, mesh_base_url: str = "http://127.0.0.1:8090") -> None:
+        self.workspace_dir = workspace_dir
+        self.mesh_base_url = mesh_base_url.rstrip("/")
+        self._lock = threading.Lock()
+        self.running = False
+        self.project: str = ""
+        self.model: str = ""
+        self.started_at: str | None = None
+        self.last_exit_code: int | None = None
+        self.last_log: str = "Idle. Select a project and enter a coding task."
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "running": self.running,
+                "project": self.project,
+                "model": self.model,
+                "started_at": self.started_at,
+                "last_exit_code": self.last_exit_code,
+                "last_log": self.last_log,
+            }
+
+    def trigger(self, *, project: str, prompt: str, model: str = "qwen2.5-coder:7b", target_file: str = "") -> tuple[bool, str]:
+        if not project or not prompt.strip():
+            return False, "Both project and prompt are required."
+        try:
+            proj_root = _safe_resolve(self.workspace_dir, project)
+        except ValueError as exc:
+            return False, str(exc)
+        if not proj_root.is_dir():
+            return False, f"Project not found: {project}"
+
+        with self._lock:
+            if self.running:
+                return False, "Code agent is already running a task."
+            self.running = True
+            self.project = project
+            self.model = model
+            self.started_at = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+            self.last_log = f"Starting coding task on '{project}' using {model}..."
+
+        def _worker() -> None:
+            try:
+                aider_bin = Path.home() / ".aider-venv" / "bin" / "aider"
+                if aider_bin.is_file():
+                    cmd = [
+                        str(aider_bin),
+                        "--yes-always",
+                        "--no-auto-commits",
+                        "--openai-api-base",
+                        f"{self.mesh_base_url}/v1",
+                        "--openai-api-key",
+                        "local-forge",
+                        "--model",
+                        f"openai/{model}",
+                        "--message",
+                        prompt,
+                    ]
+                    if target_file:
+                        cmd.append(target_file)
+                    proc = subprocess.run(cmd, cwd=str(proj_root), capture_output=True, text=True, timeout=600, check=False)
+                    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-6000:]
+                    with self._lock:
+                        self.last_exit_code = proc.returncode
+                        self.last_log = out or f"aider exited with {proc.returncode}"
+                else:
+                    # Built-in lightweight file editor fallback using the local mesh gateway
+                    file_ctx = ""
+                    if target_file:
+                        fp = _safe_resolve(proj_root, target_file)
+                        if fp.is_file():
+                            file_ctx = f"\nCurrent contents of {target_file}:\n```\n{fp.read_text(encoding='utf-8', errors='ignore')[:12000]}\n```\n"
+                    sys_prompt = (
+                        "You are an autonomous software engineer. Respond with concise, actionable code changes. "
+                        "If editing a specific file, output a fenced code block with the full updated file contents."
+                    )
+                    user_msg = f"Project: {project}\nTask: {prompt}\n{file_ctx}"
+                    with httpx.Client(base_url=self.mesh_base_url, timeout=300.0, trust_env=False) as client:
+                        resp = client.post(
+                            "/v1/chat/completions",
+                            json={
+                                "model": model,
+                                "stream": False,
+                                "messages": [
+                                    {"role": "system", "content": sys_prompt},
+                                    {"role": "user", "content": user_msg},
+                                ],
+                            },
+                        )
+                        resp.raise_for_status()
+                        content = resp.json()["choices"][0]["message"]["content"]
+                    with self._lock:
+                        self.last_exit_code = 0
+                        self.last_log = content[-6000:]
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    self.last_exit_code = 1
+                    self.last_log = f"Agent error: {exc}"
+            finally:
+                with self._lock:
+                    self.running = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True, f"Code agent started on '{project}' ({model})."

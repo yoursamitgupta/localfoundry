@@ -14,13 +14,21 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import yaml
 
 from .feedback import FeedbackLoop, record_with_tokenmeter
 from .ui import MANIFEST_JSON, MOBILE_UI_HTML
+from .workspace import (
+    CodeAgentController,
+    git_status_and_diff,
+    list_projects,
+    list_tree,
+    read_project_file,
+    run_project_tests,
+)
 
 
 @dataclass
@@ -599,7 +607,9 @@ def run_mesh_server(
     port: int,
     router: MeshRouter,
 ) -> None:
-    pipeline = _PipelineController(router.workspace_dir)
+    ws_root = router.workspace_dir or Path.home()
+    pipeline = _PipelineController(ws_root)
+    code_agent = CodeAgentController(ws_root, mesh_base_url=f"http://127.0.0.1:{port}")
 
     class Handler(BaseHTTPRequestHandler):
         def _cors_headers(self) -> None:
@@ -646,6 +656,38 @@ def run_mesh_server(
                 return
             if self.path == "/api/pipeline/status":
                 self._send_json(200, pipeline.status())
+                return
+            if self.path == "/api/code/projects":
+                self._send_json(200, {"projects": list_projects(ws_root)})
+                return
+            if self.path == "/api/code/status":
+                self._send_json(200, code_agent.status())
+                return
+            if self.path.startswith("/api/code/tree"):
+                qs = parse_qs(urlparse(self.path).query)
+                proj = (qs.get("project") or [""])[0]
+                rel = (qs.get("dir") or [""])[0]
+                try:
+                    self._send_json(200, {"entries": list_tree(ws_root, proj, rel)})
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(400, {"error": str(exc)})
+                return
+            if self.path.startswith("/api/code/file"):
+                qs = parse_qs(urlparse(self.path).query)
+                proj = (qs.get("project") or [""])[0]
+                rel = (qs.get("path") or [""])[0]
+                try:
+                    self._send_json(200, read_project_file(ws_root, proj, rel))
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(400, {"error": str(exc)})
+                return
+            if self.path.startswith("/api/code/diff"):
+                qs = parse_qs(urlparse(self.path).query)
+                proj = (qs.get("project") or [""])[0]
+                try:
+                    self._send_json(200, git_status_and_diff(ws_root, proj))
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(400, {"error": str(exc)})
                 return
             if self.path == "/health":
                 statuses = [asdict(s) for s in router.fleet_status()]
@@ -701,6 +743,25 @@ def run_mesh_server(
                     self._send_json(200 if ok else 400, {"ok": ok, "detail": detail})
                 except Exception as exc:  # noqa: BLE001
                     self._send_json(500, {"ok": False, "detail": str(exc)})
+                return
+            if self.path == "/api/code/run":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                ok, msg = code_agent.trigger(
+                    project=str(body.get("project") or "").strip(),
+                    prompt=str(body.get("prompt") or "").strip(),
+                    model=str(body.get("model") or "qwen2.5-coder:7b").strip(),
+                    target_file=str(body.get("target_file") or "").strip(),
+                )
+                self._send_json(202 if ok else 409, {"ok": ok, "message": msg})
+                return
+            if self.path == "/api/code/test":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                try:
+                    self._send_json(200, run_project_tests(ws_root, str(body.get("project") or "").strip()))
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(400, {"ok": False, "output": str(exc)})
                 return
             if self.path not in {"/v1/chat/completions", "/chat/completions"}:
                 self._send_json(404, {"error": "Not found"})

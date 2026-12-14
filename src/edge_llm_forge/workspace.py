@@ -327,8 +327,10 @@ def run_code_chat_turn(
     messages: list[dict[str, str]],
     target_file: str = "",
     mesh_base_url: str = "http://127.0.0.1:8090",
+    auto_fix: bool = True,
+    max_fix_rounds: int = 2,
 ) -> dict[str, Any]:
-    """Run one Discuss or Build turn; auto-creates a new project if none is selected."""
+    """Run one Discuss or Build turn; auto-creates project and self-fixes failing tests in Build mode."""
     auto_new = not project or project == "__auto__"
     tree_summary = "(new project — no files yet)"
     file_ctx = ""
@@ -356,7 +358,8 @@ def run_code_chat_turn(
                 "===FILE: relative/path/to/file.ext===\n"
                 "<full file content>\n"
                 "===END_FILE===\n"
-                "Include a concise README.md, clean folder structure, and tests. Briefly explain what you created."
+                "Include a concise README.md, clean folder structure, and runnable unit tests (standard library or pytest). "
+                "Briefly explain what you created."
             )
         else:
             sys_prompt = (
@@ -393,6 +396,8 @@ def run_code_chat_turn(
     active_project = "" if auto_new else project
     files_written: list[str] = []
     created_project = False
+    test_result: dict[str, Any] | None = None
+    fix_rounds = 0
 
     if mode == "build":
         has_files = bool(FILE_BLOCK_RE.search(reply))
@@ -403,7 +408,6 @@ def run_code_chat_turn(
             if not PROJECT_NAME_RE.match(cand):
                 cand = _slug_project_name(last_user)
             workspace_dir.mkdir(parents=True, exist_ok=True)
-            # Avoid colliding with an existing project folder
             base_cand = cand
             idx = 2
             while (workspace_dir / cand).exists():
@@ -417,6 +421,47 @@ def run_code_chat_turn(
             proj_root = _safe_resolve(workspace_dir, active_project)
             files_written = apply_file_blocks(proj_root, reply)
 
+            # Auto-Test & Self-Fix Loop
+            if auto_fix and files_written:
+                test_result = run_project_tests(workspace_dir, active_project)
+                no_runner = "No recognized test runner" in test_result.get("output", "")
+                if not no_runner:
+                    loop_msgs = list(payload_msgs) + [{"role": "assistant", "content": reply}]
+                    while not test_result["ok"] and fix_rounds < max_fix_rounds:
+                        fix_rounds += 1
+                        err_snip = test_result.get("output", "")[-3000:]
+                        loop_msgs.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"The test suite failed (attempt {fix_rounds}/{max_fix_rounds}):\n"
+                                    f"```\n{err_snip}\n```\n"
+                                    "Fix the failing code or tests and output ONLY the updated files using "
+                                    "===FILE: path=== ... ===END_FILE=== blocks."
+                                ),
+                            }
+                        )
+                        with httpx.Client(base_url=mesh_base_url.rstrip("/"), timeout=300.0, trust_env=False) as client:
+                            r_fix = client.post(
+                                "/v1/chat/completions",
+                                json={
+                                    "model": model or "qwen2.5-coder:7b",
+                                    "stream": False,
+                                    "messages": loop_msgs[-14:],
+                                    "temperature": 0.15,
+                                },
+                            )
+                            r_fix.raise_for_status()
+                            fix_reply = r_fix.json()["choices"][0]["message"]["content"]
+                        patched = apply_file_blocks(proj_root, fix_reply)
+                        loop_msgs.append({"role": "assistant", "content": fix_reply})
+                        for pf in patched:
+                            if pf not in files_written:
+                                files_written.append(pf)
+                        if not patched:
+                            break
+                        test_result = run_project_tests(workspace_dir, active_project)
+
     diff_info = git_status_and_diff(workspace_dir, active_project) if (active_project and files_written) else None
     return {
         "ok": True,
@@ -427,5 +472,7 @@ def run_code_chat_turn(
         "created_project": created_project,
         "reply": reply,
         "files_written": files_written,
+        "test_result": test_result,
+        "fix_rounds": fix_rounds,
         "diff": diff_info,
     }

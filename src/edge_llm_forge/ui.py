@@ -932,6 +932,11 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
             pills.push(`<span class="badge up" style="margin-right:0.3rem;">Wrote ${f}</span>`);
           }
         }
+        if (data.test_result && !(data.test_result.output || '').includes('No recognized test runner')) {
+          const tOk = data.test_result.ok;
+          const rounds = data.fix_rounds ? (' (' + data.fix_rounds + ' auto-fix)') : '';
+          pills.push(`<span class="badge ${tOk ? 'up' : 'down'}" style="margin-right:0.3rem;">Tests: ${tOk ? 'PASS' : 'FAIL'}${rounds}</span>`);
+        }
         if (pills.length) {
           const badgeRow = document.createElement('div');
           badgeRow.style.marginTop = '0.5rem';

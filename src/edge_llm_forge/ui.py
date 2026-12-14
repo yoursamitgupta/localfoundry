@@ -291,24 +291,51 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
     <section id="tab-code" class="tab-panel">
       <div class="card">
         <h2>
-          Workspace Explorer
+          Discuss &amp; Build Studio
+          <div class="row">
+            <button class="sec sm" onclick="runProjectTests()">Run Tests</button>
+            <button class="sec sm" onclick="clearCodeChat()">Clear</button>
+          </div>
+        </h2>
+        <div class="col">
+          <div class="row">
+            <select id="codeProject" onchange="onProjectChange()" style="flex:1;">
+              <option value="__auto__">✨ Auto (Agent creates project)</option>
+            </select>
+            <select id="codeMode" style="width:auto;">
+              <option value="discuss">💬 Discuss</option>
+              <option value="build">🛠️ Build</option>
+            </select>
+          </div>
+          <div class="row">
+            <select id="codeModel" style="flex:1;"></select>
+          </div>
+          <input id="codeTargetFile" placeholder="Optional active file (tap any file below to attach)" />
+          <div id="codeChatBox" class="chat-box">
+            <div class="msg bot">
+              <div class="msg-meta">LocalFoundry Coder</div>Start typing right away! In <strong>💬 Discuss</strong> we plan architecture; switch to <strong>🛠️ Build</strong> and I'll name the project, create its folder structure &amp; files, and show them below.
+            </div>
+          </div>
+          <textarea id="codePrompt" placeholder="e.g., Build a FastAPI task manager with SQLite and pytest..."></textarea>
+          <button id="codeRunBtn" onclick="sendCodeChat()">Send to Coding Agent</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>
+          Project Files &amp; Folder Structure
           <button class="sec sm" onclick="loadCodeWorkspace()">Refresh</button>
         </h2>
         <div class="col">
           <div class="row">
-            <input id="newProjName" placeholder="New project name (e.g. my-api)" style="flex:1;" />
-            <button class="sm" onclick="createNewProject()">+ New</button>
-          </div>
-          <div class="row">
-            <input id="cloneRepoUrl" placeholder="https://github.com/owner/repo" style="flex:1;" />
-            <button class="sec sm" onclick="cloneGithubProject()">Clone</button>
-          </div>
-          <select id="codeProject" onchange="onProjectChange()"></select>
-          <div class="row">
-            <span id="codeBreadcrumb" class="sub" style="flex:1;">/</span>
+            <span id="codeBreadcrumb" class="sub" style="flex:1;">No project created yet — ask the agent to build one above!</span>
             <button class="sec sm" onclick="treeUp()">↑ Up</button>
           </div>
-          <div id="codeTree" class="sub">Create a project or clone a GitHub repo above to begin.</div>
+          <div id="codeTree" class="sub">Once the agent creates a project (or you clone one below), its folders and files appear here.</div>
+          <div class="row" style="margin-top:0.4rem;">
+            <input id="cloneRepoUrl" placeholder="Or clone existing: https://github.com/owner/repo" style="flex:1;" />
+            <button class="sec sm" onclick="cloneGithubProject()">Clone</button>
+          </div>
         </div>
       </div>
 
@@ -321,36 +348,9 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h2>
-          Discuss &amp; Build Studio
-          <div class="row">
-            <button class="sec sm" onclick="runProjectTests()">Run Tests</button>
-            <button class="sec sm" onclick="clearCodeChat()">Clear</button>
-          </div>
-        </h2>
-        <div class="col">
-          <div class="row">
-            <select id="codeModel" style="flex:1;"></select>
-            <select id="codeMode" style="width:auto;">
-              <option value="discuss">💬 Discuss</option>
-              <option value="build">🛠️ Build &amp; Edit</option>
-            </select>
-          </div>
-          <input id="codeTargetFile" placeholder="Active file context (tap any file below to attach)" />
-          <div id="codeChatBox" class="chat-box">
-            <div class="msg bot">
-              <div class="msg-meta">LocalFoundry Coder</div>Switch between <strong>💬 Discuss</strong> (plan &amp; design) and <strong>🛠️ Build &amp; Edit</strong> (writes real files &amp; updates live git diff).
-            </div>
-          </div>
-          <textarea id="codePrompt" placeholder="Discuss architecture or ask me to build/edit files..."></textarea>
-          <button id="codeRunBtn" onclick="sendCodeChat()">Send to Coding Agent</button>
-        </div>
-      </div>
-
-      <div class="card">
         <h2>Live File Changes (git diff) <button class="sec sm" onclick="loadGitDiff()">Refresh Diff</button></h2>
-        <div id="gitStatusList" class="sub" style="margin-bottom:0.5rem;">Select a project to inspect changes.</div>
-        <div id="gitDiffView" class="code-view">(No diff loaded)</div>
+        <div id="gitStatusList" class="sub" style="margin-bottom:0.5rem;">Changes appear here as the agent builds.</div>
+        <div id="gitDiffView" class="code-view">(No diff yet)</div>
       </div>
     </section>
   </div>
@@ -743,20 +743,25 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    async function loadCodeWorkspace() {
+    async function loadCodeWorkspace(selectName) {
       const sel = document.getElementById('codeProject');
       try {
         const res = await fetch('/api/code/projects');
         const data = await res.json();
         const projects = data.projects || [];
-        const prev = sel.value;
-        sel.innerHTML = projects.length
-          ? projects.map(p => `<option value="${p.name}">${p.name}${p.is_git ? ' (git)' : ''}</option>`).join('')
-          : '<option value="">No projects found</option>';
-        if (prev && projects.some(p => p.name === prev)) sel.value = prev;
-        if (sel.value) {
+        const prev = selectName || sel.value || '__auto__';
+        const opts = ['<option value="__auto__">✨ Auto (Agent creates project)</option>']
+          .concat(projects.map(p => `<option value="${p.name}">📁 ${p.name}${p.is_git ? ' (git)' : ''}</option>`));
+        sel.innerHTML = opts.join('');
+        if (prev && (prev === '__auto__' || projects.some(p => p.name === prev))) {
+          sel.value = prev;
+        }
+        if (sel.value && sel.value !== '__auto__') {
           await loadTree(currentRelDir);
           await loadGitDiff();
+        } else {
+          document.getElementById('codeBreadcrumb').textContent = 'Auto mode — agent will name & create your project';
+          document.getElementById('codeTree').textContent = 'Once the agent builds a project (or you select one above), its folders and files appear here.';
         }
       } catch (e) {
         document.getElementById('codeTree').textContent = 'Error: ' + e;
@@ -766,6 +771,14 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
     async function onProjectChange() {
       currentRelDir = '';
       document.getElementById('codeTargetFile').value = '';
+      const proj = document.getElementById('codeProject').value;
+      if (!proj || proj === '__auto__') {
+        document.getElementById('codeBreadcrumb').textContent = 'Auto mode — agent will name & create your project';
+        document.getElementById('codeTree').textContent = 'Ask the agent in Build mode to scaffold a new project.';
+        document.getElementById('gitStatusList').textContent = 'No project selected yet.';
+        document.getElementById('gitDiffView').textContent = '(No diff yet)';
+        return;
+      }
       await loadTree('');
       await loadGitDiff();
     }
@@ -866,13 +879,12 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
     }
 
     async function sendCodeChat() {
-      const project = document.getElementById('codeProject').value;
+      const project = document.getElementById('codeProject').value || '__auto__';
       const model = document.getElementById('codeModel').value || 'qwen2.5-coder:7b';
       const mode = document.getElementById('codeMode').value || 'discuss';
       const target_file = document.getElementById('codeTargetFile').value.trim();
       const promptEl = document.getElementById('codePrompt');
       const prompt = promptEl.value.trim();
-      if (!project) { showToast('Create or select a project first'); return; }
       if (!prompt) { showToast('Type a message or build request'); return; }
 
       const box = document.getElementById('codeChatBox');
@@ -911,16 +923,28 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
         bodyEl.textContent = data.reply || '';
         codeChatHistory.push({ role: 'assistant', content: data.reply || '' });
 
+        const pills = [];
+        if (data.created_project && data.project) {
+          pills.push(`<span class="badge up" style="margin-right:0.3rem;">Created 📁 ${data.project}</span>`);
+        }
         if (data.files_written && data.files_written.length) {
+          for (const f of data.files_written) {
+            pills.push(`<span class="badge up" style="margin-right:0.3rem;">Wrote ${f}</span>`);
+          }
+        }
+        if (pills.length) {
           const badgeRow = document.createElement('div');
           badgeRow.style.marginTop = '0.5rem';
-          badgeRow.innerHTML = data.files_written
-            .map(f => `<span class="badge up" style="margin-right:0.3rem;">Wrote ${f}</span>`)
-            .join('');
+          badgeRow.innerHTML = pills.join('');
           bDiv.appendChild(badgeRow);
-          showToast('Updated ' + data.files_written.length + ' file(s)!');
-          await loadTree(currentRelDir);
-          await loadGitDiff();
+          showToast(data.created_project ? ('Created ' + data.project + '!') : ('Updated ' + data.files_written.length + ' file(s)!'));
+          if (data.project) {
+            currentRelDir = '';
+            await loadCodeWorkspace(data.project);
+          } else {
+            await loadTree(currentRelDir);
+            await loadGitDiff();
+          }
         }
         box.scrollTop = box.scrollHeight;
       } catch (e) {

@@ -287,6 +287,15 @@ class CodeAgentController:
 
 
 FILE_BLOCK_RE = re.compile(r"===\s*FILE:\s*([^\n=]+?)\s*===\s*\n(.*?)\n===\s*END_FILE\s*===", flags=re.DOTALL)
+PROJECT_TAG_RE = re.compile(r"===\s*PROJECT:\s*([a-zA-Z0-9._-]+)\s*===")
+
+
+def _slug_project_name(text: str) -> str:
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    stop = {"a", "an", "the", "build", "create", "make", "me", "for", "with", "in", "using", "app", "project"}
+    meaningful = [w for w in words if w not in stop][:3] or words[:3]
+    slug = "-".join(meaningful)[:40].strip("-")
+    return slug or f"project-{int(time.time())}"
 
 
 def apply_file_blocks(proj_root: Path, llm_text: str) -> list[str]:
@@ -319,37 +328,51 @@ def run_code_chat_turn(
     target_file: str = "",
     mesh_base_url: str = "http://127.0.0.1:8090",
 ) -> dict[str, Any]:
-    """Run one Discuss or Build turn with project context; in Build mode, apply file edits to disk."""
-    proj_root = _safe_resolve(workspace_dir, project)
-    if not proj_root.is_dir():
-        raise FileNotFoundError(f"Project not found: {project}")
-
-    tree_entries = list_tree(workspace_dir, project, "", max_items=60)
-    tree_summary = "\n".join(f"- {e['path']} ({e['type']})" for e in tree_entries) or "(empty project)"
-
+    """Run one Discuss or Build turn; auto-creates a new project if none is selected."""
+    auto_new = not project or project == "__auto__"
+    tree_summary = "(new project — no files yet)"
     file_ctx = ""
-    if target_file:
-        try:
-            finfo = read_project_file(workspace_dir, project, target_file, max_bytes=12000)
-            file_ctx = f"\nActive file `{target_file}`:\n```\n{finfo['content']}\n```\n"
-        except Exception:  # noqa: BLE001
-            file_ctx = ""
+
+    if not auto_new:
+        proj_root = _safe_resolve(workspace_dir, project)
+        if not proj_root.is_dir():
+            raise FileNotFoundError(f"Project not found: {project}")
+        tree_entries = list_tree(workspace_dir, project, "", max_items=60)
+        tree_summary = "\n".join(f"- {e['path']} ({e['type']})" for e in tree_entries) or "(empty project)"
+        if target_file:
+            try:
+                finfo = read_project_file(workspace_dir, project, target_file, max_bytes=12000)
+                file_ctx = f"\nActive file `{target_file}`:\n```\n{finfo['content']}\n```\n"
+            except Exception:  # noqa: BLE001
+                file_ctx = ""
 
     if mode == "build":
-        sys_prompt = (
-            f"You are an expert AI software engineer working inside project `{project}`.\n"
-            f"Top-level files:\n{tree_summary}\n{file_ctx}\n"
-            "When creating or modifying files, you MUST output each complete file using this exact format:\n"
-            "===FILE: relative/path/to/file.ext===\n"
-            "<full file content>\n"
-            "===END_FILE===\n"
-            "Briefly explain what you built before or after the file blocks."
-        )
+        if auto_new:
+            sys_prompt = (
+                "You are an expert AI software engineer scaffolding a brand-new project from scratch.\n"
+                "Choose a clean kebab-case project folder name and output it on its own line:\n"
+                "===PROJECT: short-kebab-name===\n\n"
+                "Then output every file in the project using this exact format:\n"
+                "===FILE: relative/path/to/file.ext===\n"
+                "<full file content>\n"
+                "===END_FILE===\n"
+                "Include a concise README.md, clean folder structure, and tests. Briefly explain what you created."
+            )
+        else:
+            sys_prompt = (
+                f"You are an expert AI software engineer working inside project `{project}`.\n"
+                f"Top-level files:\n{tree_summary}\n{file_ctx}\n"
+                "When creating or modifying files, you MUST output each complete file using this exact format:\n"
+                "===FILE: relative/path/to/file.ext===\n"
+                "<full file content>\n"
+                "===END_FILE===\n"
+                "Briefly explain what you built before or after the file blocks."
+            )
     else:
+        scope = f"inside project `{project}`.\nTop-level files:\n{tree_summary}\n{file_ctx}" if not auto_new else "with the user on a new software idea."
         sys_prompt = (
-            f"You are a senior Principal Architect pair-programming inside project `{project}`.\n"
-            f"Top-level files:\n{tree_summary}\n{file_ctx}\n"
-            "Discuss architecture, trade-offs, and step-by-step plans concisely. Do NOT write files yet."
+            f"You are a senior Principal Architect pair-programming {scope}\n"
+            "Discuss architecture, folder structure, trade-offs, and step-by-step plans concisely. Do NOT write files yet."
         )
 
     payload_msgs = [{"role": "system", "content": sys_prompt}] + messages[-12:]
@@ -367,13 +390,41 @@ def run_code_chat_turn(
         node = resp.headers.get("x-forge-node", "mesh")
         reply = resp.json()["choices"][0]["message"]["content"]
 
-    files_written = apply_file_blocks(proj_root, reply) if mode == "build" else []
-    diff_info = git_status_and_diff(workspace_dir, project) if files_written else None
+    active_project = "" if auto_new else project
+    files_written: list[str] = []
+    created_project = False
+
+    if mode == "build":
+        has_files = bool(FILE_BLOCK_RE.search(reply))
+        if auto_new and has_files:
+            tag_m = PROJECT_TAG_RE.search(reply)
+            last_user = next((m.get("content", "") for m in reversed(messages) if m.get("role") == "user"), "new-project")
+            cand = tag_m.group(1).strip().lower() if tag_m else _slug_project_name(last_user)
+            if not PROJECT_NAME_RE.match(cand):
+                cand = _slug_project_name(last_user)
+            workspace_dir.mkdir(parents=True, exist_ok=True)
+            # Avoid colliding with an existing project folder
+            base_cand = cand
+            idx = 2
+            while (workspace_dir / cand).exists():
+                cand = f"{base_cand}-{idx}"
+                idx += 1
+            create_project(workspace_dir, cand)
+            active_project = cand
+            created_project = True
+
+        if active_project:
+            proj_root = _safe_resolve(workspace_dir, active_project)
+            files_written = apply_file_blocks(proj_root, reply)
+
+    diff_info = git_status_and_diff(workspace_dir, active_project) if (active_project and files_written) else None
     return {
         "ok": True,
         "node": node,
         "model": model,
         "mode": mode,
+        "project": active_project,
+        "created_project": created_project,
         "reply": reply,
         "files_written": files_written,
         "diff": diff_info,

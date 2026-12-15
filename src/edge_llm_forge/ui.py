@@ -537,16 +537,19 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
         `).join('');
 
         const prev = sel.value;
-        sel.innerHTML = models.length
-          ? models.map(m => `<option value="${m}">${m}</option>`).join('')
-          : '<option value="auto">auto</option>';
-        if (prev && models.includes(prev)) sel.value = prev;
+        const smartOpts = [
+          '<option value="auto">✨ Auto (Smart Route)</option>',
+          '<option value="__parallel__">⚡ Parallel (Combine All NUCs)</option>',
+        ];
+        sel.innerHTML = smartOpts.concat(models.map(m => `<option value="${m}">${m}</option>`)).join('');
+        if (prev && (prev === 'auto' || prev === '__parallel__' || models.includes(prev))) sel.value = prev;
 
         const codeSel = document.getElementById('codeModel');
         if (codeSel) {
           const prevCode = codeSel.value;
-          codeSel.innerHTML = sel.innerHTML;
-          if (prevCode && models.includes(prevCode)) {
+          codeSel.innerHTML = ['<option value="auto">✨ Auto (Smart Route)</option>']
+            .concat(models.map(m => `<option value="${m}">${m}</option>`)).join('');
+          if (prevCode && (prevCode === 'auto' || models.includes(prevCode))) {
             codeSel.value = prevCode;
           } else {
             const coder = models.find(m => m.includes('coder:7b')) || models.find(m => m.includes('coder:14b')) || models.find(m => m.includes('coder'));
@@ -660,37 +663,58 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
       let fullReply = '';
       let node = 'mesh';
       try {
-        const res = await fetch('/v1/chat/completions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model, stream: true, messages: chatHistory })
-        });
-        if (!res.ok) throw new Error((await res.text()) || ('HTTP ' + res.status));
-        node = res.headers.get('x-forge-node') || 'mesh';
-        head.innerHTML = '<span class="spark">✦</span>' + node + ' · ' + model;
+        if (model === '__parallel__') {
+          head.innerHTML = '<span class="spark">✦</span>Running across ALL online NUCs in parallel...';
+          const res = await fetch('/api/mesh/distribute', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt })
+          });
+          const data = await res.json();
+          if (!data.ok) throw new Error(data.error || 'Parallel execution failed');
+          const used = (data.workers || []).map(w => w.node).join(' + ');
+          node = 'parallel(' + used + ')';
+          head.innerHTML = '<span class="spark">✦</span>' + node + ' · ' + Math.round((data.total_latency_ms || 0) / 1000) + 's';
+          fullReply = data.combined || '';
+          bodySpan.textContent = fullReply;
+        } else {
+          const res = await fetch('/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-forge-session': currentChatThreadId || 'chat-default',
+            },
+            body: JSON.stringify({ model, stream: true, messages: chatHistory })
+          });
+          if (!res.ok) throw new Error((await res.text()) || ('HTTP ' + res.status));
+          node = res.headers.get('x-forge-node') || 'mesh';
+          const saved = Number(res.headers.get('x-forge-vce-saved-tokens') || '0');
+          const vceNote = saved > 0 ? (' · VCE -' + saved + ' tok') : '';
+          head.innerHTML = '<span class="spark">✦</span>' + node + vceNote;
 
-        const reader = res.body.getReader();
-        const dec = new TextDecoder();
-        let buf = '';
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
-          const parts = buf.split('\n\n');
-          buf = parts.pop() || '';
-          for (const p of parts) {
-            if (!p.startsWith('data: ')) continue;
-            const payload = p.slice(6).trim();
-            if (payload === '[DONE]') continue;
-            try {
-              const obj = JSON.parse(payload);
-              const tok = obj.choices && obj.choices[0] && obj.choices[0].delta && obj.choices[0].delta.content;
-              if (tok) {
-                fullReply += tok;
-                bodySpan.textContent = fullReply;
-                box.scrollTop = box.scrollHeight;
-              }
-            } catch {}
+          const reader = res.body.getReader();
+          const dec = new TextDecoder();
+          let buf = '';
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            const parts = buf.split('\n\n');
+            buf = parts.pop() || '';
+            for (const p of parts) {
+              if (!p.startsWith('data: ')) continue;
+              const payload = p.slice(6).trim();
+              if (payload === '[DONE]') continue;
+              try {
+                const obj = JSON.parse(payload);
+                const tok = obj.choices && obj.choices[0] && obj.choices[0].delta && obj.choices[0].delta.content;
+                if (tok) {
+                  fullReply += tok;
+                  bodySpan.textContent = fullReply;
+                  box.scrollTop = box.scrollHeight;
+                }
+              } catch {}
+            }
           }
         }
         if (fullReply) {

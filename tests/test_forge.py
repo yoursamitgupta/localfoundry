@@ -177,3 +177,45 @@ name = "envguard"
     written = apply_file_blocks(tmp_path, llm_out)
     assert written == ["pyproject.toml"]
     assert 'name = "envguard"' in (tmp_path / "pyproject.toml").read_text(encoding="utf-8")
+
+
+def test_vce_folds_middle_code_and_enforces_token_budget() -> None:
+    from edge_llm_forge.vce import VirtualContextEngine, fold_code_blocks_in_text
+
+    big_py = "```python\n" + "def compute(x: int) -> int:\n" + ("    x += 1\n" * 40) + "    return x\n```"
+    folded = fold_code_blocks_in_text(big_py)
+    assert len(folded) < len(big_py)
+    assert "# ... folded ..." in folded
+
+    # Traceback blocks must NOT be folded
+    err_py = "```python\nTraceback (most recent call last):\n" + ("  line\n" * 10) + "ValueError: bad\n```"
+    assert fold_code_blocks_in_text(err_py) == err_py
+
+    vce = VirtualContextEngine(max_input_tokens=300, sink_count=2, tail_count=2)
+    msgs = [{"role": "system", "content": "You are a helpful architect."}]
+    msgs.append({"role": "user", "content": "Initial goal."})
+    for i in range(10):
+        msgs.append({"role": "user", "content": f"Turn {i} " + ("detail " * 40)})
+    opt, stats = vce.optimize(msgs, session_id="test-sess")
+    assert stats.final_tokens <= 300
+    assert stats.evicted_messages > 0
+    assert opt[0]["role"] == "system"
+
+
+def test_smart_intent_router_selects_optimal_node_and_model() -> None:
+    from edge_llm_forge.distributor import classify_intent, select_best_node_and_model
+    from edge_llm_forge.mesh import NodeStatus
+
+    assert classify_intent("Refactor this Python FastAPI endpoint and fix pytest") == "code"
+    assert classify_intent("Compare microservices vs monolith architecture trade-offs") == "reasoning"
+    assert classify_intent("Hi, summarize this in 2 bullets") == "fast"
+
+    fleet = [
+        NodeStatus("nuc-2", "http://127.0.0.1:11434", "medium", 2, True, 12.0, ["qwen2.5:3b", "qwen2.5:1.5b"]),
+        NodeStatus("nuc-1", "http://100.64.0.11:11434", "fast", 3, True, 55.0, ["qwen2.5-coder:7b", "qwen3:4b"]),
+    ]
+    n_code, m_code, _ = select_best_node_and_model(fleet, "code")
+    assert n_code.name == "nuc-1" and m_code == "qwen2.5-coder:7b"
+
+    n_fast, m_fast, _ = select_best_node_and_model(fleet, "fast")
+    assert n_fast.name == "nuc-2" and m_fast == "qwen2.5:3b"

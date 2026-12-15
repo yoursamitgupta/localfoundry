@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "localfoundry"
-version = "0.2.0"
+version = "0.3.0"
 description = "Turn spare Intel NUCs, mini-PCs, and Macs into a private, mobile-controlled local AI cluster for Chat, Coding & Automation."
 readme = "README.md"
 license = "MIT"

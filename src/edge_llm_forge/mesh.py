@@ -19,9 +19,11 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import yaml
 
+from .distributor import classify_intent, distribute_and_combine, select_best_node_and_model
 from .feedback import FeedbackLoop, record_with_tokenmeter
 from .history import HistoryStore
 from .ui import MANIFEST_JSON, MOBILE_UI_HTML
+from .vce import ShadowMemoryWorker, VirtualContextEngine
 from .workspace import (
     CodeAgentController,
     CodeChatJobManager,
@@ -85,6 +87,17 @@ class MeshRouter:
         self.workspace_dir = workspace_dir
         self.feedback = feedback
         self._model_cache: dict[str, tuple[float, list[str]]] = {}
+
+    def smart_select(self, messages: list[dict[str, Any]]) -> tuple[MeshNode | None, str, str]:
+        """Auto-select the most efficient node + model based on prompt intent."""
+        last_user = next((str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), "")
+        intent = classify_intent(last_user)
+        statuses = self.fleet_status()
+        best_status, best_model, reason = select_best_node_and_model(statuses, intent)
+        if not best_status:
+            return None, "", reason
+        node = next((n for n in self.nodes if n.name == best_status.name), None)
+        return node, best_model, reason
 
     def probe_node(self, node: MeshNode, timeout: float = 2.0) -> NodeStatus:
         t0 = time.perf_counter()
@@ -248,10 +261,18 @@ class MeshRouter:
     ) -> tuple[str, Iterator[bytes]]:
         """Route streaming chat completions and yield OpenAI-compatible SSE bytes."""
         req_model = body.get("model")
-        if req_model and req_model != "auto":
+        route_reason = f"explicit={req_model}"
+        if not req_model or req_model == "auto":
+            smart_node, smart_model, route_reason = self.smart_select(body.get("messages", []))
+            if smart_node and smart_model:
+                candidates = [smart_node] + [n for n in self.nodes if n.name != smart_node.name]
+                req_model = smart_model
+            else:
+                candidates = self.ordered_candidates(preferred_tier, requested_model=req_model)
+        else:
             self._refresh_model_cache_if_stale()
+            candidates = self.ordered_candidates(preferred_tier, requested_model=req_model)
 
-        candidates = self.ordered_candidates(preferred_tier, requested_model=req_model)
         selected_node: MeshNode | None = None
         selected_model = req_model or ""
         errors: list[str] = []
@@ -351,7 +372,7 @@ class MeshRouter:
                             if raw_line:
                                 yield (raw_line + "\n\n").encode("utf-8")
 
-        return node_to_use.name, _gen()
+        return f"{node_to_use.name} ({route_reason})", _gen()
 
 
 def _find_content_engine_dir(workspace_dir: Path | None) -> Path | None:
@@ -620,6 +641,8 @@ def run_mesh_server(
     code_root = (projects_dir or (Path.home() / "projects")).expanduser()
     code_root.mkdir(parents=True, exist_ok=True)
     history = HistoryStore(Path.cwd() / "data" / "history.db")
+    shadow_worker = ShadowMemoryWorker(mesh_base_url=f"http://127.0.0.1:{port}")
+    vce = VirtualContextEngine(max_input_tokens=6144, shadow_worker=shadow_worker)
     pipeline = _PipelineController(ws_root)
     code_agent = CodeAgentController(code_root, mesh_base_url=f"http://127.0.0.1:{port}")
     code_jobs = CodeChatJobManager(code_root, mesh_base_url=f"http://127.0.0.1:{port}", history=history)
@@ -866,12 +889,37 @@ def run_mesh_server(
                 except Exception as exc:  # noqa: BLE001
                     self._send_json(400, {"ok": False, "output": str(exc)})
                 return
+            if self.path == "/api/mesh/distribute":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                prompt = str(body.get("prompt") or "").strip()
+                if not prompt:
+                    self._send_json(400, {"ok": False, "error": "prompt is required"})
+                    return
+                try:
+                    res = distribute_and_combine(router, prompt, subtasks=body.get("subtasks"))
+                    self._send_json(200, res)
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(502, {"ok": False, "error": str(exc)})
+                return
             if self.path not in {"/v1/chat/completions", "/chat/completions"}:
                 self._send_json(404, {"error": "Not found"})
                 return
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
             tier = self.headers.get("x-forge-tier")
+            session_id = self.headers.get("x-forge-session") or "default"
+
+            # Apply Virtual Context Engine (VCE) unless explicitly disabled
+            vce_headers: dict[str, str] = {}
+            if self.headers.get("x-forge-vce", "on").lower() != "off" and isinstance(body.get("messages"), list):
+                opt_msgs, vstats = vce.optimize(body["messages"], session_id=session_id)
+                body["messages"] = opt_msgs
+                vce_headers = {
+                    "x-forge-vce-raw-tokens": str(vstats.raw_tokens),
+                    "x-forge-vce-final-tokens": str(vstats.final_tokens),
+                    "x-forge-vce-saved-tokens": str(vstats.saved_tokens),
+                }
 
             if body.get("stream"):
                 try:
@@ -882,6 +930,8 @@ def run_mesh_server(
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.send_header("x-forge-node", node_name)
+                    for hk, hv in vce_headers.items():
+                        self.send_header(hk, hv)
                     self.end_headers()
                     for chunk in stream_iter:
                         self.wfile.write(chunk)
@@ -892,14 +942,12 @@ def run_mesh_server(
 
             try:
                 resp, node_name, latency_ms = router.route_chat(body, preferred_tier=tier)
-                self._send_json(
-                    200,
-                    resp,
-                    extra_headers={
-                        "x-forge-node": node_name,
-                        "x-forge-latency-ms": str(latency_ms),
-                    },
-                )
+                extra = {
+                    "x-forge-node": node_name,
+                    "x-forge-latency-ms": str(latency_ms),
+                    **vce_headers,
+                }
+                self._send_json(200, resp, extra_headers=extra)
             except Exception as exc:  # noqa: BLE001
                 self._send_json(502, {"error": str(exc)})
 

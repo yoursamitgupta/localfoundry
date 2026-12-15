@@ -387,7 +387,7 @@ def run_code_chat_turn(
     target_file: str = "",
     mesh_base_url: str = "http://127.0.0.1:8090",
     auto_fix: bool = True,
-    max_fix_rounds: int = 2,
+    max_fix_rounds: int = 1,
     on_progress: Any = None,
 ) -> dict[str, Any]:
     """Run one Discuss or Build turn; auto-creates project and self-fixes failing tests in Build mode."""
@@ -475,11 +475,16 @@ def run_code_chat_turn(
             proj_root = _safe_resolve(workspace_dir, active_project)
             files_written = apply_file_blocks(proj_root, reply)
 
-            # Auto-Test & Self-Fix Loop
+            # Auto-Test & Self-Fix Loop (resilient: never discards already-written files)
             if auto_fix and files_written:
                 test_result = run_project_tests(workspace_dir, active_project)
-                no_runner = "No recognized test runner" in test_result.get("output", "")
-                if not no_runner:
+                out_low = (test_result.get("output") or "").lower()
+                no_tests = (
+                    "no recognized test runner" in out_low
+                    or test_result.get("exit_code") == 5
+                    or "collected 0 items" in out_low
+                )
+                if not no_tests:
                     loop_msgs = list(payload_msgs) + [{"role": "assistant", "content": reply}]
                     while not test_result["ok"] and fix_rounds < max_fix_rounds:
                         fix_rounds += 1
@@ -495,13 +500,16 @@ def run_code_chat_turn(
                                 ),
                             }
                         )
-                        fix_reply, _ = _stream_mesh_completion(
-                            mesh_base_url,
-                            model=model or "qwen2.5-coder:7b",
-                            messages=loop_msgs[-14:],
-                            temperature=0.15,
-                            on_progress=on_progress,
-                        )
+                        try:
+                            fix_reply, _ = _stream_mesh_completion(
+                                mesh_base_url,
+                                model=model or "qwen2.5-coder:7b",
+                                messages=loop_msgs[-14:],
+                                temperature=0.15,
+                                on_progress=on_progress,
+                            )
+                        except Exception:  # noqa: BLE001
+                            break
                         patched = apply_file_blocks(proj_root, fix_reply)
                         loop_msgs.append({"role": "assistant", "content": fix_reply})
                         for pf in patched:

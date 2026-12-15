@@ -102,9 +102,17 @@ class MeshRouter:
         self._model_cache: dict[str, tuple[float, list[str]]] = {}
 
     def smart_select(self, messages: list[dict[str, Any]]) -> tuple[MeshNode | None, str, str]:
-        """Auto-select the most efficient node + model based on prompt intent."""
-        last_user = next((str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), "")
-        intent = classify_intent(last_user)
+        """Auto-select the most efficient node + model based on prompt intent (including vision)."""
+        has_image = any(
+            isinstance(m.get("content"), list)
+            and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+            for m in messages
+        )
+        if has_image:
+            intent = "vision"
+        else:
+            last_user = next((str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), "")
+            intent = classify_intent(last_user)
         statuses = self.fleet_status()
         best_status, best_model, reason = select_best_node_and_model(statuses, intent)
         if not best_status:

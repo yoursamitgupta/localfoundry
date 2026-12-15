@@ -49,6 +49,13 @@ def select_best_node_and_model(
                     return m
         return None
 
+    if intent == "vision":
+        for pat_group in (["qwen2.5vl", "llama3.2-vision", "llava", "minicpm-v"], ["moondream", "vl", "vision"]):
+            for s in sorted(with_models, key=lambda x: x.priority):
+                m = _pick_model(s.models, pat_group)
+                if m:
+                    return s, m, f"intent=vision -> {s.name}/{m}"
+
     if intent == "code":
         # Prefer heavy node with coder model, else any node with coder:14b/7b, else coder:*, else first
         for pat_group in (["coder:14b", "coder:7b", "deepseek-coder"], ["coder", "qwen3"]):

@@ -368,7 +368,10 @@ def _stream_mesh_completion(
                             on_progress(node, token_count)
                 except Exception:  # noqa: BLE001
                     continue
-    return "".join(chunks), node
+    text = "".join(chunks).strip()
+    if not text:
+        raise RuntimeError(f"Model '{model}' on node '{node}' returned an empty response (node may have restarted or timed out).")
+    return text, node
 
 
 def run_code_chat_turn(

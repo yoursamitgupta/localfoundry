@@ -141,3 +141,24 @@ nope
     assert written == ["app/hello.py"]
     assert 'return f"Hello, {name}"' in (tmp_path / "app" / "hello.py").read_text(encoding="utf-8")
     assert not (tmp_path.parent.parent / "etc" / "evil.txt").exists()
+
+
+def test_history_store_persists_threads_and_binds_projects(tmp_path: Path) -> None:
+    from edge_llm_forge.history import HistoryStore
+
+    store = HistoryStore(tmp_path / "history.db")
+    tid = store.ensure_thread(scope="code", project="", title="Build envguard")
+    store.add_message(tid, role="user", content="Build envguard", meta={"mode": "build"})
+    store.bind_thread_project(tid, "envguard")
+    store.add_message(tid, role="assistant", content="Done", meta={"files_written": ["README.md"]})
+
+    threads = store.list_threads(scope="code", project="envguard")
+    assert len(threads) == 1
+    assert threads[0]["project"] == "envguard"
+
+    msgs = store.get_messages(tid)
+    assert len(msgs) == 2
+    assert msgs[1]["meta"]["files_written"] == ["README.md"]
+
+    store.clear_thread(tid)
+    assert store.get_messages(tid) == []

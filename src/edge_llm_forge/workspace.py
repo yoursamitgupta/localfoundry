@@ -525,14 +525,21 @@ def run_code_chat_turn(
 
 
 class CodeChatJobManager:
-    """Runs Discuss & Build turns asynchronously with live step progress surviving page reloads."""
+    """Runs Discuss & Build turns asynchronously with live step progress and SQLite history persistence."""
 
-    def __init__(self, workspace_dir: Path, mesh_base_url: str = "http://127.0.0.1:8090") -> None:
+    def __init__(
+        self,
+        workspace_dir: Path,
+        mesh_base_url: str = "http://127.0.0.1:8090",
+        history: Any = None,
+    ) -> None:
         self.workspace_dir = workspace_dir
         self.mesh_base_url = mesh_base_url.rstrip("/")
+        self.history = history
         self._lock = threading.Lock()
         self._state: dict[str, Any] = {
             "job_id": None,
+            "thread_id": None,
             "running": False,
             "stage": "Idle",
             "events": [],
@@ -564,13 +571,28 @@ class CodeChatJobManager:
         model: str,
         messages: list[dict[str, str]],
         target_file: str = "",
+        thread_id: str | None = None,
     ) -> tuple[bool, dict[str, Any]]:
+        clean_proj = "" if (not project or project == "__auto__") else project
+        last_user_msg = next((m.get("content", "") for m in reversed(messages) if m.get("role") == "user"), "")
+        tid = thread_id
+        if self.history is not None:
+            tid = self.history.ensure_thread(
+                thread_id=tid,
+                scope="code",
+                project=clean_proj,
+                title=f"Project: {clean_proj}" if clean_proj else (last_user_msg[:60] or "New Build"),
+            )
+            if last_user_msg:
+                self.history.add_message(tid, role="user", content=last_user_msg, meta={"mode": mode, "model": model})
+
         with self._lock:
             if self._state["running"]:
                 return False, self.snapshot()
             job_id = f"job-{int(time.time())}"
             self._state = {
                 "job_id": job_id,
+                "thread_id": tid,
                 "running": True,
                 "stage": f"Queued ({mode.upper()}) on {model}",
                 "events": [f"[{datetime.now(timezone.utc).strftime('%H:%M:%S')}] Started {mode.upper()} job on {model}"],
@@ -599,6 +621,8 @@ class CodeChatJobManager:
                 )
                 if res.get("created_project"):
                     self._log_event("Created project", res.get("project", ""))
+                    if self.history is not None and tid:
+                        self.history.bind_thread_project(tid, res["project"])
                 if res.get("files_written"):
                     self._log_event("Wrote files", ", ".join(res["files_written"]))
                 tr = res.get("test_result")
@@ -606,6 +630,24 @@ class CodeChatJobManager:
                     status = "PASS" if tr.get("ok") else "FAIL"
                     self._log_event(f"Tests {status}", f"auto-fix rounds: {res.get('fix_rounds', 0)}")
                 self._log_event("Completed", f"via {res.get('node', 'mesh')}")
+
+                if self.history is not None and tid:
+                    self.history.add_message(
+                        tid,
+                        role="assistant",
+                        content=res.get("reply", ""),
+                        meta={
+                            "node": res.get("node", "mesh"),
+                            "model": model,
+                            "mode": mode,
+                            "project": res.get("project", ""),
+                            "created_project": res.get("created_project", False),
+                            "files_written": res.get("files_written", []),
+                            "test_ok": tr.get("ok") if tr else None,
+                            "fix_rounds": res.get("fix_rounds", 0),
+                        },
+                    )
+                res["thread_id"] = tid
                 with self._lock:
                     self._state["result"] = res
                     self._state["elapsed_sec"] = round(time.time() - (self._state["started_ts"] or time.time()), 1)

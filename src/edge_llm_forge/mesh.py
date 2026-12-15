@@ -20,6 +20,7 @@ import httpx
 import yaml
 
 from .feedback import FeedbackLoop, record_with_tokenmeter
+from .history import HistoryStore
 from .ui import MANIFEST_JSON, MOBILE_UI_HTML
 from .workspace import (
     CodeAgentController,
@@ -616,9 +617,10 @@ def run_mesh_server(
     ws_root = router.workspace_dir or Path.home()
     code_root = (projects_dir or (Path.home() / "projects")).expanduser()
     code_root.mkdir(parents=True, exist_ok=True)
+    history = HistoryStore(Path.cwd() / "data" / "history.db")
     pipeline = _PipelineController(ws_root)
     code_agent = CodeAgentController(code_root, mesh_base_url=f"http://127.0.0.1:{port}")
-    code_jobs = CodeChatJobManager(code_root, mesh_base_url=f"http://127.0.0.1:{port}")
+    code_jobs = CodeChatJobManager(code_root, mesh_base_url=f"http://127.0.0.1:{port}", history=history)
 
     class Handler(BaseHTTPRequestHandler):
         def _cors_headers(self) -> None:
@@ -666,6 +668,20 @@ def run_mesh_server(
                 return
             if self.path == "/api/pipeline/status":
                 self._send_json(200, pipeline.status())
+                return
+            if self.path.startswith("/api/history/threads"):
+                qs = parse_qs(urlparse(self.path).query)
+                scope = (qs.get("scope") or [None])[0]
+                proj = qs.get("project", [None])[0]
+                self._send_json(200, {"threads": history.list_threads(scope=scope, project=proj)})
+                return
+            if self.path.startswith("/api/history/messages"):
+                qs = parse_qs(urlparse(self.path).query)
+                tid = (qs.get("thread_id") or [""])[0]
+                if not tid:
+                    self._send_json(400, {"error": "thread_id required"})
+                    return
+                self._send_json(200, {"thread_id": tid, "messages": history.get_messages(tid)})
                 return
             if self.path == "/api/code/projects":
                 self._send_json(200, {"projects": list_projects(code_root), "root": str(code_root)})
@@ -769,15 +785,46 @@ def run_mesh_server(
                 ok, msg = clone_github_repo(code_root, str(body.get("github_url") or ""))
                 self._send_json(201 if ok else 400, {"ok": ok, "message": msg})
                 return
+            if self.path == "/api/history/messages":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                scope = str(body.get("scope") or "chat")
+                project = str(body.get("project") or "")
+                role = str(body.get("role") or "user")
+                content = str(body.get("content") or "")
+                tid = history.ensure_thread(
+                    thread_id=body.get("thread_id"),
+                    scope=scope,
+                    project=project,
+                    title=content[:60] if role == "user" and content else "New Conversation",
+                )
+                mid = history.add_message(
+                    tid,
+                    role=role,
+                    content=content,
+                    meta=dict(body.get("meta") or {}),
+                    title_hint=content[:60] if role == "user" else "",
+                )
+                self._send_json(201, {"ok": True, "thread_id": tid, "message_id": mid})
+                return
+            if self.path == "/api/history/clear":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                tid = str(body.get("thread_id") or "").strip()
+                if tid:
+                    history.clear_thread(tid)
+                self._send_json(200, {"ok": True})
+                return
             if self.path == "/api/code/job":
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 ok, snap = code_jobs.start(
                     project=str(body.get("project") or "").strip(),
-                    mode=str(body.get("mode") or "discuss").strip(),
+                    mode=str(body.get("mode") or "build").strip(),
                     model=str(body.get("model") or "qwen2.5-coder:7b").strip(),
                     messages=list(body.get("messages") or []),
                     target_file=str(body.get("target_file") or "").strip(),
+                    thread_id=str(body.get("thread_id") or "").strip() or None,
                 )
                 self._send_json(202 if ok else 409, snap)
                 return

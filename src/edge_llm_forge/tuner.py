@@ -68,6 +68,8 @@ def build_tuning_plan(hw: HardwareProfile) -> TuningPlan:
         "OLLAMA_MAX_LOADED_MODELS": str(max_loaded),
         "OLLAMA_KEEP_ALIVE": "30m",
     }
+    if hw.accelerator == "intel_igpu":
+        ollama_env["OLLAMA_IGPU_ENABLE"] = "1"
 
     llama_flags = [
         f"--threads {threads}",

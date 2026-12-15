@@ -286,7 +286,10 @@ class CodeAgentController:
         return True, f"Code agent started on '{project}' ({model})."
 
 
-FILE_BLOCK_RE = re.compile(r"===\s*FILE:\s*([^\n=]+?)\s*===\s*\n(.*?)\n===\s*END_FILE\s*===", flags=re.DOTALL)
+FILE_BLOCK_RE = re.compile(
+    r"(?:===|###)\s*FILE:\s*([^\n=#]+?)\s*(?:===|###)?\s*\n(.*?)\n(?:===|###)\s*END_FILE\s*(?:===|###)?",
+    flags=re.DOTALL,
+)
 MD_FILE_BLOCK_RE = re.compile(
     r"(?:^|\n)(?:#{1,4}\s*|\*\*|`)?([A-Za-z0-9._-]+/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+|README\.md|pyproject\.toml|package\.json)(?:\*\*|`)?[:\s]*\n```[a-zA-Z0-9_-]*\n(.*?)\n```",
     flags=re.DOTALL,

@@ -162,3 +162,18 @@ def test_history_store_persists_threads_and_binds_projects(tmp_path: Path) -> No
 
     store.clear_thread(tid)
     assert store.get_messages(tid) == []
+
+
+def test_apply_file_blocks_supports_hash_file_headers(tmp_path: Path) -> None:
+    from edge_llm_forge.workspace import apply_file_blocks
+
+    llm_out = """### FILE: pyproject.toml
+```toml
+[project]
+name = "envguard"
+```
+### END_FILE
+"""
+    written = apply_file_blocks(tmp_path, llm_out)
+    assert written == ["pyproject.toml"]
+    assert 'name = "envguard"' in (tmp_path / "pyproject.toml").read_text(encoding="utf-8")

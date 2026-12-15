@@ -88,6 +88,34 @@ def load_nodes_config(path: Path) -> tuple[str, int, list[MeshNode]]:
     return host, port, nodes
 
 
+def _normalize_messages_for_ollama(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert OpenAI multimodal content arrays (`image_url`) into Ollama `/api/chat` `images`."""
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        content = m.get("content")
+        if not isinstance(content, list):
+            out.append(m)
+            continue
+        texts: list[str] = []
+        images: list[str] = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text":
+                texts.append(str(part.get("text", "")))
+            elif part.get("type") == "image_url":
+                url = str((part.get("image_url") or {}).get("url", ""))
+                if "," in url:
+                    url = url.split(",", 1)[1]
+                if url:
+                    images.append(url)
+        nm: dict[str, Any] = {"role": m.get("role", "user"), "content": "\n".join(texts).strip()}
+        if images:
+            nm["images"] = images
+        out.append(nm)
+    return out
+
+
 class MeshRouter:
     def __init__(
         self,
@@ -216,7 +244,7 @@ class MeshRouter:
                 with httpx.Client(base_url=base, timeout=300.0, trust_env=not _bypass_proxy(base)) as client:
                     if node.provider == "ollama":
                         model = self._resolve_ollama_model(client, node, req_model)
-                        msgs = body.get("messages", [])
+                        msgs = _normalize_messages_for_ollama(body.get("messages", []))
                         max_tok = int(body.get("max_tokens", 4096))
                         payload = {
                             "model": model,

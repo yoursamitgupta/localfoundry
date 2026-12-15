@@ -68,8 +68,9 @@ def build_tuning_plan(hw: HardwareProfile) -> TuningPlan:
         "OLLAMA_MAX_LOADED_MODELS": str(max_loaded),
         "OLLAMA_KEEP_ALIVE": "30m",
     }
-    if hw.accelerator == "intel_igpu":
-        ollama_env["OLLAMA_IGPU_ENABLE"] = "1"
+    # Note: Benchmarks on 7th-gen Intel Kaby Lake Iris Plus 640 showed tuned AVX2 CPU
+    # (25.62 tok/s prefill / 7.18 tok/s gen) outperforms Vulkan iGPU (14.29 / 6.14 tok/s)
+    # and avoids Ubuntu 24.04 Mesa Vulkan resets, so OLLAMA_IGPU_ENABLE is intentionally left off.
 
     llama_flags = [
         f"--threads {threads}",

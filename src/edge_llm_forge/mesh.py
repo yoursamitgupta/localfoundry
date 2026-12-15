@@ -188,8 +188,8 @@ class MeshRouter:
                             "stream": False,
                             "options": {
                                 "temperature": body.get("temperature", 0.7),
-                                "num_predict": body.get("max_tokens", 2048),
-                                "num_ctx": 4096,
+                                "num_predict": body.get("max_tokens", 4096),
+                                "num_ctx": 8192,
                             },
                         }
                         r = client.post("/api/chat", json=payload)
@@ -297,8 +297,8 @@ class MeshRouter:
                         "stream": True,
                         "options": {
                             "temperature": body.get("temperature", 0.7),
-                            "num_predict": body.get("max_tokens", 2048),
-                            "num_ctx": 4096,
+                            "num_predict": body.get("max_tokens", 4096),
+                            "num_ctx": 8192,
                         },
                     }
                     with client.stream("POST", "/api/chat", json=payload) as resp:

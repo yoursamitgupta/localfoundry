@@ -66,6 +66,19 @@ def _bypass_proxy(base_url: str) -> bool:
     return host in {"localhost", "127.0.0.1", "::1"} or host.startswith(("100.", "192.168.", "10.", "172."))
 
 
+def _dynamic_num_ctx(messages: list[dict[str, Any]], requested_max_tokens: int) -> int:
+    """Right-size num_ctx per workload: 4096 for snappy chat, 8192 for coding, 16384 only for large payloads."""
+    from .vce import estimate_messages_tokens
+
+    in_tok = estimate_messages_tokens(messages)
+    total = in_tok + min(requested_max_tokens, 4096)
+    if in_tok > 6144 or total > 8192:
+        return 16384
+    if in_tok <= 1500 and requested_max_tokens <= 2048:
+        return 4096
+    return 8192
+
+
 def load_nodes_config(path: Path) -> tuple[str, int, list[MeshNode]]:
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     srv = raw.get("server", {})
@@ -195,14 +208,16 @@ class MeshRouter:
                 with httpx.Client(base_url=base, timeout=300.0, trust_env=not _bypass_proxy(base)) as client:
                     if node.provider == "ollama":
                         model = self._resolve_ollama_model(client, node, req_model)
+                        msgs = body.get("messages", [])
+                        max_tok = int(body.get("max_tokens", 4096))
                         payload = {
                             "model": model,
-                            "messages": body.get("messages", []),
+                            "messages": msgs,
                             "stream": False,
                             "options": {
                                 "temperature": body.get("temperature", 0.7),
-                                "num_predict": body.get("max_tokens", 4096),
-                                "num_ctx": 8192,
+                                "num_predict": max_tok,
+                                "num_ctx": _dynamic_num_ctx(msgs, max_tok),
                                 "repeat_penalty": 1.15,
                             },
                         }
@@ -313,14 +328,16 @@ class MeshRouter:
         def _gen() -> Iterator[bytes]:
             with httpx.Client(base_url=base, timeout=300.0, trust_env=not _bypass_proxy(base)) as client:
                 if node_to_use.provider == "ollama":
+                    msgs = body.get("messages", [])
+                    max_tok = int(body.get("max_tokens", 4096))
                     payload = {
                         "model": model_to_use,
-                        "messages": body.get("messages", []),
+                        "messages": msgs,
                         "stream": True,
                         "options": {
                             "temperature": body.get("temperature", 0.7),
-                            "num_predict": body.get("max_tokens", 4096),
-                            "num_ctx": 8192,
+                            "num_predict": max_tok,
+                            "num_ctx": _dynamic_num_ctx(msgs, max_tok),
                             "repeat_penalty": 1.15,
                         },
                     }

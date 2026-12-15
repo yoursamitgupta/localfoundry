@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -64,6 +67,37 @@ class NodeStatus:
 def _bypass_proxy(base_url: str) -> bool:
     host = (urlparse(base_url).hostname or "").lower()
     return host in {"localhost", "127.0.0.1", "::1"} or host.startswith(("100.", "192.168.", "10.", "172."))
+
+
+def verify_premises_egress(base_url: str, payload: str = "") -> tuple[bool, str]:
+    """Enforce zero-egress premises policy via local-egress-guard (or built-in RFC1918/CGNAT fallback)."""
+    mode = os.environ.get("LOCALFOUNDRY_EGRESS_MODE", "STRICT_LOCAL_ONLY").strip().upper()
+    sibling = Path(__file__).resolve().parents[3] / "local-egress-guard"
+    if sibling.is_dir() and str(sibling) not in sys.path:
+        sys.path.insert(0, str(sibling))
+    try:
+        from guard import EgressGuard  # type: ignore[import-not-found]
+
+        dec = EgressGuard(mode=mode).inspect(base_url, payload=payload)
+        return dec.allowed, f"{dec.verdict}: {dec.reason}"
+    except Exception:
+        pass
+
+    # Standalone zero-dep fallback matching local-egress-guard STRICT_LOCAL_ONLY rules
+    host = (urlparse(base_url).hostname or "").strip().lower().strip("[]")
+    if host in {"localhost", "ip6-localhost"} or host.endswith((".local", ".ts.net")):
+        return True, "ALLOWED_LOCAL"
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_private or ip.is_link_local:
+            return True, "ALLOWED_LOCAL"
+        if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"):
+            return True, "ALLOWED_LOCAL"
+    except ValueError:
+        pass
+    if mode == "STRICT_LOCAL_ONLY":
+        return False, f"BLOCKED_STRICT_LOCAL: Refused outbound LLM traffic to non-premises host '{host}'"
+    return True, "ALLOWED_GATED"
 
 
 def _dynamic_num_ctx(messages: list[dict[str, Any]], requested_max_tokens: int) -> int:
@@ -240,6 +274,10 @@ class MeshRouter:
         for node in self.ordered_candidates(preferred_tier, requested_model=req_model):
             t0 = time.perf_counter()
             base = node.base_url.rstrip("/")
+            allowed_egress, egress_reason = verify_premises_egress(base, payload=json.dumps(body.get("messages", [])))
+            if not allowed_egress:
+                errors.append(f"{node.name}: {egress_reason}")
+                continue
             try:
                 with httpx.Client(base_url=base, timeout=300.0, trust_env=not _bypass_proxy(base)) as client:
                     if node.provider == "ollama":

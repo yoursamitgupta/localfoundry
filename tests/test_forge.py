@@ -219,3 +219,14 @@ def test_smart_intent_router_selects_optimal_node_and_model() -> None:
 
     n_fast, m_fast, _ = select_best_node_and_model(fleet, "fast")
     assert n_fast.name == "nuc-2" and m_fast == "qwen2.5:3b"
+
+
+def test_zero_egress_guard_blocks_external_node() -> None:
+    from edge_llm_forge.mesh import verify_premises_egress
+
+    ok_lan, _ = verify_premises_egress("http://100.64.0.10:11434/api/chat", "hello")
+    assert ok_lan is True
+
+    ok_ext, reason = verify_premises_egress("https://api.openai.com/v1/chat/completions", "secret")
+    assert ok_ext is False
+    assert "BLOCKED_STRICT_LOCAL" in reason

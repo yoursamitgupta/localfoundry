@@ -305,6 +305,9 @@ def _slug_project_name(text: str) -> str:
     return slug or f"project-{int(time.time())}"
 
 
+VALID_REL_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+
+
 def apply_file_blocks(proj_root: Path, llm_text: str) -> list[str]:
     """Parse ===FILE: rel/path=== blocks (or Markdown filename+code fences) and write safely inside proj_root."""
     written: list[str] = []
@@ -313,7 +316,10 @@ def apply_file_blocks(proj_root: Path, llm_text: str) -> list[str]:
         matches = list(MD_FILE_BLOCK_RE.finditer(llm_text))
 
     for match in matches:
-        rel = match.group(1).strip().lstrip("/")
+        raw_rel = match.group(1).strip().strip("`*'\"").lstrip("/")
+        rel = re.split(r"[<>\s:]", raw_rel, maxsplit=1)[0].strip("/")
+        if not rel or not VALID_REL_PATH_RE.match(rel):
+            continue
         content = match.group(2)
         lines = content.splitlines()
         if len(lines) >= 2 and lines[0].strip().startswith("```") and lines[-1].strip() == "```":
@@ -413,23 +419,22 @@ def run_code_chat_turn(
             sys_prompt = (
                 "You are an expert AI software engineer scaffolding a brand-new project from scratch.\n"
                 "Choose a clean kebab-case project folder name and output it on its own line:\n"
-                "===PROJECT: short-kebab-name===\n\n"
-                "Then output every file in the project using this exact format:\n"
-                "===FILE: relative/path/to/file.ext===\n"
-                "<full file content>\n"
+                "===PROJECT: my-tool===\n\n"
+                "Then output each file using this exact format (put ONLY the file path after FILE:):\n"
+                "===FILE: src/app.py===\n"
+                "print('hello')\n"
                 "===END_FILE===\n"
-                "Include a concise README.md, clean folder structure, and runnable unit tests (standard library or pytest). "
-                "Briefly explain what you created."
+                "Include a concise README.md, clean folder structure, and runnable unit tests."
             )
         else:
             sys_prompt = (
                 f"You are an expert AI software engineer working inside project `{project}`.\n"
                 f"Top-level files:\n{tree_summary}\n{file_ctx}\n"
-                "When creating or modifying files, you MUST output each complete file using this exact format:\n"
-                "===FILE: relative/path/to/file.ext===\n"
-                "<full file content>\n"
+                "Output each created or updated file using this exact format (put ONLY the file path after FILE:):\n"
+                "===FILE: src/app.py===\n"
+                "print('hello')\n"
                 "===END_FILE===\n"
-                "Briefly explain what you built before or after the file blocks."
+                "Briefly explain what you built."
             )
     else:
         scope = f"inside project `{project}`.\nTop-level files:\n{tree_summary}\n{file_ctx}" if not auto_new else "with the user on a new software idea."

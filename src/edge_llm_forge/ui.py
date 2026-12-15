@@ -303,8 +303,8 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
               <option value="__auto__">✨ Auto (Agent creates project)</option>
             </select>
             <select id="codeMode" style="width:auto;">
+              <option value="build" selected>🛠️ Build</option>
               <option value="discuss">💬 Discuss</option>
-              <option value="build">🛠️ Build</option>
             </select>
           </div>
           <div class="row">
@@ -458,7 +458,7 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
           if (prevCode && models.includes(prevCode)) {
             codeSel.value = prevCode;
           } else {
-            const coder = models.find(m => m.includes('coder'));
+            const coder = models.find(m => m.includes('coder:7b')) || models.find(m => m.includes('coder:14b')) || models.find(m => m.includes('coder'));
             if (coder) codeSel.value = coder;
           }
         }

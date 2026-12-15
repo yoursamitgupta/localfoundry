@@ -287,6 +287,10 @@ class CodeAgentController:
 
 
 FILE_BLOCK_RE = re.compile(r"===\s*FILE:\s*([^\n=]+?)\s*===\s*\n(.*?)\n===\s*END_FILE\s*===", flags=re.DOTALL)
+MD_FILE_BLOCK_RE = re.compile(
+    r"(?:^|\n)(?:#{1,4}\s*|\*\*|`)?([A-Za-z0-9._-]+/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+|README\.md|pyproject\.toml|package\.json)(?:\*\*|`)?[:\s]*\n```[a-zA-Z0-9_-]*\n(.*?)\n```",
+    flags=re.DOTALL,
+)
 PROJECT_TAG_RE = re.compile(r"===\s*PROJECT:\s*([a-zA-Z0-9._-]+)\s*===")
 
 
@@ -299,12 +303,15 @@ def _slug_project_name(text: str) -> str:
 
 
 def apply_file_blocks(proj_root: Path, llm_text: str) -> list[str]:
-    """Parse ===FILE: rel/path=== ... ===END_FILE=== blocks and write them safely inside proj_root."""
+    """Parse ===FILE: rel/path=== blocks (or Markdown filename+code fences) and write safely inside proj_root."""
     written: list[str] = []
-    for match in FILE_BLOCK_RE.finditer(llm_text):
+    matches = list(FILE_BLOCK_RE.finditer(llm_text))
+    if not matches:
+        matches = list(MD_FILE_BLOCK_RE.finditer(llm_text))
+
+    for match in matches:
         rel = match.group(1).strip().lstrip("/")
         content = match.group(2)
-        # Strip accidental outer markdown code fences if the local model added them
         lines = content.splitlines()
         if len(lines) >= 2 and lines[0].strip().startswith("```") and lines[-1].strip() == "```":
             content = "\n".join(lines[1:-1])
@@ -314,7 +321,9 @@ def apply_file_blocks(proj_root: Path, llm_text: str) -> list[str]:
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(content.rstrip("\n") + "\n", encoding="utf-8")
-        written.append(str(dest.relative_to(proj_root.resolve())))
+        rel_str = str(dest.relative_to(proj_root.resolve()))
+        if rel_str not in written:
+            written.append(rel_str)
     return written
 
 
@@ -400,7 +409,7 @@ def run_code_chat_turn(
     fix_rounds = 0
 
     if mode == "build":
-        has_files = bool(FILE_BLOCK_RE.search(reply))
+        has_files = bool(FILE_BLOCK_RE.search(reply) or MD_FILE_BLOCK_RE.search(reply))
         if auto_new and has_files:
             tag_m = PROJECT_TAG_RE.search(reply)
             last_user = next((m.get("content", "") for m in reversed(messages) if m.get("role") == "user"), "new-project")

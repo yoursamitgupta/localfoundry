@@ -230,3 +230,17 @@ def test_zero_egress_guard_blocks_external_node() -> None:
     ok_ext, reason = verify_premises_egress("https://api.openai.com/v1/chat/completions", "secret")
     assert ok_ext is False
     assert "BLOCKED_STRICT_LOCAL" in reason
+
+
+def test_cold_start_keep_alive_policy(monkeypatch) -> None:
+    from edge_llm_forge.mesh import resolve_keep_alive
+
+    monkeypatch.delenv("LOCALFOUNDRY_COLD_START", raising=False)
+    monkeypatch.delenv("LOCALFOUNDRY_KEEP_ALIVE", raising=False)
+    assert resolve_keep_alive("moondream:latest") == "30s"
+    assert resolve_keep_alive("qwen2.5-coder:7b") == "30s"
+    assert resolve_keep_alive("qwen2.5:3b") == "2m"
+
+    monkeypatch.setenv("LOCALFOUNDRY_COLD_START", "1")
+    assert resolve_keep_alive("qwen2.5:3b") == 0
+    assert resolve_keep_alive("qwen2.5:3b", requested="5m") == "5m"

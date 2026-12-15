@@ -100,6 +100,26 @@ def verify_premises_egress(base_url: str, payload: str = "") -> tuple[bool, str]
     return True, "ALLOWED_GATED"
 
 
+def resolve_keep_alive(model_name: str, requested: str | int | None = None) -> str | int:
+    """Scale-to-zero / Cold-Start memory policy for Ollama models.
+
+    When LOCALFOUNDRY_COLD_START=1 (or requested=0), models unload immediately
+    after completing a task (0 MB idle RAM) and wake on demand for the next task.
+    """
+    if requested is not None and requested != "":
+        return requested
+    cold = os.environ.get("LOCALFOUNDRY_COLD_START", "").strip().lower()
+    if cold in {"1", "true", "yes", "strict"}:
+        return 0
+    env_ka = os.environ.get("LOCALFOUNDRY_KEEP_ALIVE", "").strip()
+    if env_ka:
+        return 0 if env_ka == "0" else env_ka
+    lower = (model_name or "").lower()
+    if any(tag in lower for tag in ("moondream", "vl", "vision", "7b", "14b", "30b", "coder")):
+        return "30s"
+    return "2m"
+
+
 def _dynamic_num_ctx(messages: list[dict[str, Any]], requested_max_tokens: int) -> int:
     """Right-size num_ctx per workload: 4096 for snappy chat, 8192 for coding, 16384 only for large payloads."""
     from .vce import estimate_messages_tokens
@@ -225,6 +245,45 @@ class MeshRouter:
         with ThreadPoolExecutor(max_workers=len(self.nodes)) as pool:
             return list(pool.map(self.probe_node, self.nodes))
 
+    def fleet_loaded_models(self) -> list[dict[str, Any]]:
+        """Query Ollama /api/ps across every node to report active RAM usage."""
+        loaded: list[dict[str, Any]] = []
+        for node in self.nodes:
+            if node.provider != "ollama":
+                continue
+            base = node.base_url.rstrip("/")
+            try:
+                with httpx.Client(base_url=base, timeout=3.0, trust_env=not _bypass_proxy(base)) as client:
+                    r = client.get("/api/ps")
+                    if r.status_code == 200:
+                        for m in r.json().get("models", []):
+                            loaded.append({
+                                "node": node.name,
+                                "model": m.get("name", ""),
+                                "size_mb": round(int(m.get("size", 0)) / (1024 * 1024), 1),
+                                "expires_at": m.get("expires_at", ""),
+                            })
+            except Exception:
+                continue
+        return loaded
+
+    def sleep_all_models(self) -> dict[str, Any]:
+        """Unload all loaded models across the fleet (keep_alive=0 -> 0 MB idle RAM)."""
+        loaded = self.fleet_loaded_models()
+        unloaded: list[str] = []
+        for item in loaded:
+            node = next((n for n in self.nodes if n.name == item["node"]), None)
+            if not node:
+                continue
+            base = node.base_url.rstrip("/")
+            try:
+                with httpx.Client(base_url=base, timeout=5.0, trust_env=not _bypass_proxy(base)) as client:
+                    client.post("/api/generate", json={"model": item["model"], "keep_alive": 0})
+                    unloaded.append(f"{node.name}/{item['model']} ({item['size_mb']} MB freed)")
+            except Exception:
+                continue
+        return {"unloaded": unloaded, "count": len(unloaded)}
+
     def _refresh_model_cache_if_stale(self, ttl: float = 30.0) -> None:
         now = time.time()
         for node in self.nodes:
@@ -288,6 +347,7 @@ class MeshRouter:
                             "model": model,
                             "messages": msgs,
                             "stream": False,
+                            "keep_alive": resolve_keep_alive(model, body.get("keep_alive")),
                             "options": {
                                 "temperature": body.get("temperature", 0.7),
                                 "num_predict": max_tok,

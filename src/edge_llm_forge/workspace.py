@@ -327,6 +327,50 @@ def apply_file_blocks(proj_root: Path, llm_text: str) -> list[str]:
     return written
 
 
+def _stream_mesh_completion(
+    mesh_base_url: str,
+    *,
+    model: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+    on_progress: Any = None,
+) -> tuple[str, str]:
+    """Stream tokens from localfoundry /v1/chat/completions so slow CPU models never hit ReadTimeout."""
+    chunks: list[str] = []
+    token_count = 0
+    node = "mesh"
+    with httpx.Client(base_url=mesh_base_url.rstrip("/"), timeout=600.0, trust_env=False) as client:
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                "model": model or "qwen2.5-coder:7b",
+                "stream": True,
+                "messages": messages,
+                "temperature": temperature,
+            },
+        ) as resp:
+            resp.raise_for_status()
+            node = resp.headers.get("x-forge-node", "mesh")
+            for raw_line in resp.iter_lines():
+                if not raw_line or not raw_line.startswith("data: "):
+                    continue
+                payload = raw_line[6:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(payload)
+                    tok = obj.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                    if tok:
+                        chunks.append(tok)
+                        token_count += 1
+                        if on_progress and token_count % 40 == 0:
+                            on_progress(node, token_count)
+                except Exception:  # noqa: BLE001
+                    continue
+    return "".join(chunks), node
+
+
 def run_code_chat_turn(
     workspace_dir: Path,
     *,
@@ -338,6 +382,7 @@ def run_code_chat_turn(
     mesh_base_url: str = "http://127.0.0.1:8090",
     auto_fix: bool = True,
     max_fix_rounds: int = 2,
+    on_progress: Any = None,
 ) -> dict[str, Any]:
     """Run one Discuss or Build turn; auto-creates project and self-fixes failing tests in Build mode."""
     auto_new = not project or project == "__auto__"
@@ -388,19 +433,13 @@ def run_code_chat_turn(
         )
 
     payload_msgs = [{"role": "system", "content": sys_prompt}] + messages[-12:]
-    with httpx.Client(base_url=mesh_base_url.rstrip("/"), timeout=300.0, trust_env=False) as client:
-        resp = client.post(
-            "/v1/chat/completions",
-            json={
-                "model": model or "qwen2.5-coder:7b",
-                "stream": False,
-                "messages": payload_msgs,
-                "temperature": 0.2 if mode == "build" else 0.5,
-            },
-        )
-        resp.raise_for_status()
-        node = resp.headers.get("x-forge-node", "mesh")
-        reply = resp.json()["choices"][0]["message"]["content"]
+    reply, node = _stream_mesh_completion(
+        mesh_base_url,
+        model=model or "qwen2.5-coder:7b",
+        messages=payload_msgs,
+        temperature=0.2 if mode == "build" else 0.5,
+        on_progress=on_progress,
+    )
 
     active_project = "" if auto_new else project
     files_written: list[str] = []
@@ -450,18 +489,13 @@ def run_code_chat_turn(
                                 ),
                             }
                         )
-                        with httpx.Client(base_url=mesh_base_url.rstrip("/"), timeout=300.0, trust_env=False) as client:
-                            r_fix = client.post(
-                                "/v1/chat/completions",
-                                json={
-                                    "model": model or "qwen2.5-coder:7b",
-                                    "stream": False,
-                                    "messages": loop_msgs[-14:],
-                                    "temperature": 0.15,
-                                },
-                            )
-                            r_fix.raise_for_status()
-                            fix_reply = r_fix.json()["choices"][0]["message"]["content"]
+                        fix_reply, _ = _stream_mesh_completion(
+                            mesh_base_url,
+                            model=model or "qwen2.5-coder:7b",
+                            messages=loop_msgs[-14:],
+                            temperature=0.15,
+                            on_progress=on_progress,
+                        )
                         patched = apply_file_blocks(proj_root, fix_reply)
                         loop_msgs.append({"role": "assistant", "content": fix_reply})
                         for pf in patched:
@@ -545,7 +579,11 @@ class CodeChatJobManager:
 
         def _worker() -> None:
             try:
-                self._log_event("Generating with " + model, "waiting for local NUC/Mac inference...")
+                self._log_event("Streaming from " + model, "waiting for first token...")
+
+                def _on_tok(node_name: str, count: int) -> None:
+                    self._log_event(f"Writing code ({count} tokens)", f"node={node_name}")
+
                 res = run_code_chat_turn(
                     self.workspace_dir,
                     project=project,
@@ -554,6 +592,7 @@ class CodeChatJobManager:
                     messages=messages,
                     target_file=target_file,
                     mesh_base_url=self.mesh_base_url,
+                    on_progress=_on_tok,
                 )
                 if res.get("created_project"):
                     self._log_event("Created project", res.get("project", ""))

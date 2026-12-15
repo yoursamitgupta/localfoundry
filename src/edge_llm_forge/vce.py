@@ -31,10 +31,23 @@ def estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 3) // 4)
 
 
+def _has_multimodal_content(messages: list[dict[str, Any]]) -> bool:
+    return any(isinstance(m.get("content"), list) for m in messages)
+
+
 def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
     total = 0
     for m in messages:
-        total += 6 + estimate_tokens(str(m.get("content") or ""))
+        content = m.get("content")
+        if isinstance(content, list):
+            text_parts = " ".join(
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+            total += 6 + estimate_tokens(text_parts)
+        else:
+            total += 6 + estimate_tokens(str(content or ""))
     return total
 
 
@@ -225,6 +238,11 @@ class VirtualContextEngine:
     ) -> tuple[list[dict[str, Any]], VCEStats]:
         if not messages:
             return [], VCEStats(0, 0, 0, 0, 0, False, False)
+
+        # Preserve multimodal vision payloads (`image_url` lists) untouched
+        if _has_multimodal_content(messages):
+            raw_tokens = estimate_messages_tokens(messages)
+            return [dict(m) for m in messages], VCEStats(raw_tokens, raw_tokens, 0, 0, 0, False, False)
 
         raw_tokens = estimate_messages_tokens(messages)
         copied = [dict(m) for m in messages]

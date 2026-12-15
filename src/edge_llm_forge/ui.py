@@ -316,6 +316,7 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
               <div class="msg-meta">LocalFoundry Coder</div>Start typing right away! In <strong>💬 Discuss</strong> we plan architecture; switch to <strong>🛠️ Build</strong> and I'll name the project, create its folder structure &amp; files, and show them below.
             </div>
           </div>
+          <div id="codeActivityBox" class="code-view" style="display:none; max-height:130px;"></div>
           <textarea id="codePrompt" placeholder="e.g., Build a FastAPI task manager with SQLite and pytest..."></textarea>
           <button id="codeRunBtn" onclick="sendCodeChat()">Send to Coding Agent</button>
         </div>
@@ -871,11 +872,95 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
     }
 
     const codeChatHistory = [];
+    let lastRenderedJobId = null;
+    let activeJobPollTimer = null;
 
     function clearCodeChat() {
       codeChatHistory.length = 0;
       document.getElementById('codeChatBox').innerHTML =
-        '<div class="msg bot"><div class="msg-meta">LocalFoundry Coder</div>Thread cleared. Pick <strong>Discuss</strong> or <strong>Build &amp; Edit</strong> and start building.</div>';
+        '<div class="msg bot"><div class="msg-meta">LocalFoundry Coder</div>Thread cleared. Pick <strong>Discuss</strong> or <strong>Build</strong> and start building.</div>';
+    }
+
+    async function renderCompletedJob(job) {
+      if (!job || !job.job_id || lastRenderedJobId === job.job_id) return;
+      lastRenderedJobId = job.job_id;
+      const box = document.getElementById('codeChatBox');
+      const data = job.result;
+      const bDiv = document.createElement('div');
+      bDiv.className = 'msg bot';
+      const meta = document.createElement('div');
+      meta.className = 'msg-meta';
+      const bodyEl = document.createElement('div');
+
+      if (job.error || !data || !data.ok) {
+        meta.textContent = 'Error · ' + (job.elapsed_sec || 0) + 's';
+        bodyEl.textContent = job.error || (data && data.error) || 'Job failed.';
+        bDiv.appendChild(meta);
+        bDiv.appendChild(bodyEl);
+        box.appendChild(bDiv);
+        box.scrollTop = box.scrollHeight;
+        return;
+      }
+
+      meta.textContent = (data.node || 'mesh') + ' · ' + (data.model || '') + ' · ' + (data.mode || '').toUpperCase() + ' · ' + (job.elapsed_sec || 0) + 's';
+      bodyEl.textContent = data.reply || '';
+      codeChatHistory.push({ role: 'assistant', content: data.reply || '' });
+      bDiv.appendChild(meta);
+      bDiv.appendChild(bodyEl);
+
+      const pills = [];
+      if (data.created_project && data.project) {
+        pills.push(`<span class="badge up" style="margin-right:0.3rem;">Created 📁 ${data.project}</span>`);
+      }
+      if (data.files_written && data.files_written.length) {
+        for (const f of data.files_written) {
+          pills.push(`<span class="badge up" style="margin-right:0.3rem;">Wrote ${f}</span>`);
+        }
+      }
+      if (data.test_result && !(data.test_result.output || '').includes('No recognized test runner')) {
+        const tOk = data.test_result.ok;
+        const rounds = data.fix_rounds ? (' (' + data.fix_rounds + ' auto-fix)') : '';
+        pills.push(`<span class="badge ${tOk ? 'up' : 'down'}" style="margin-right:0.3rem;">Tests: ${tOk ? 'PASS' : 'FAIL'}${rounds}</span>`);
+      }
+      if (pills.length) {
+        const badgeRow = document.createElement('div');
+        badgeRow.style.marginTop = '0.5rem';
+        badgeRow.innerHTML = pills.join('');
+        bDiv.appendChild(badgeRow);
+        showToast(data.created_project ? ('Created ' + data.project + '!') : ('Updated ' + (data.files_written || []).length + ' file(s)!'));
+        if (data.project) {
+          currentRelDir = '';
+          await loadCodeWorkspace(data.project);
+        } else {
+          await loadTree(currentRelDir);
+          await loadGitDiff();
+        }
+      }
+      box.appendChild(bDiv);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function pollCodeJob() {
+      const actBox = document.getElementById('codeActivityBox');
+      const btn = document.getElementById('codeRunBtn');
+      try {
+        const res = await fetch('/api/code/job');
+        const job = await res.json();
+        if (!job.job_id) return;
+        actBox.style.display = 'block';
+        const header = job.running
+          ? `⏳ RUNNING (${job.elapsed_sec || 0}s) · ${job.stage}`
+          : (job.error ? `❌ FAILED (${job.elapsed_sec || 0}s) · ${job.stage}` : `✅ DONE (${job.elapsed_sec || 0}s) · ${job.stage}`);
+        actBox.textContent = header + '\n' + (job.events || []).join('\n');
+        btn.disabled = !!job.running;
+
+        if (!job.running) {
+          if (activeJobPollTimer) { clearInterval(activeJobPollTimer); activeJobPollTimer = null; }
+          await renderCompletedJob(job);
+        } else if (!activeJobPollTimer) {
+          activeJobPollTimer = setInterval(pollCodeJob, 2000);
+        }
+      } catch {}
     }
 
     async function sendCodeChat() {
@@ -896,65 +981,21 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
       uDiv.textContent = (mode === 'build' ? '[BUILD] ' : '[DISCUSS] ') + prompt;
       box.appendChild(uDiv);
       promptEl.value = '';
-
-      const bDiv = document.createElement('div');
-      bDiv.className = 'msg bot';
-      const meta = document.createElement('div');
-      meta.className = 'msg-meta';
-      meta.textContent = (mode === 'build' ? 'Building' : 'Thinking') + ' on ' + model + '...';
-      const bodyEl = document.createElement('div');
-      bodyEl.textContent = '...';
-      bDiv.appendChild(meta);
-      bDiv.appendChild(bodyEl);
-      box.appendChild(bDiv);
       box.scrollTop = box.scrollHeight;
       btn.disabled = true;
 
       try {
-        const res = await fetch('/api/code/chat', {
+        const res = await fetch('/api/code/job', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ project, mode, model, target_file, messages: codeChatHistory })
         });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error || 'Request failed');
-
-        meta.textContent = (data.node || 'mesh') + ' · ' + model + ' · ' + mode.toUpperCase();
-        bodyEl.textContent = data.reply || '';
-        codeChatHistory.push({ role: 'assistant', content: data.reply || '' });
-
-        const pills = [];
-        if (data.created_project && data.project) {
-          pills.push(`<span class="badge up" style="margin-right:0.3rem;">Created 📁 ${data.project}</span>`);
-        }
-        if (data.files_written && data.files_written.length) {
-          for (const f of data.files_written) {
-            pills.push(`<span class="badge up" style="margin-right:0.3rem;">Wrote ${f}</span>`);
-          }
-        }
-        if (data.test_result && !(data.test_result.output || '').includes('No recognized test runner')) {
-          const tOk = data.test_result.ok;
-          const rounds = data.fix_rounds ? (' (' + data.fix_rounds + ' auto-fix)') : '';
-          pills.push(`<span class="badge ${tOk ? 'up' : 'down'}" style="margin-right:0.3rem;">Tests: ${tOk ? 'PASS' : 'FAIL'}${rounds}</span>`);
-        }
-        if (pills.length) {
-          const badgeRow = document.createElement('div');
-          badgeRow.style.marginTop = '0.5rem';
-          badgeRow.innerHTML = pills.join('');
-          bDiv.appendChild(badgeRow);
-          showToast(data.created_project ? ('Created ' + data.project + '!') : ('Updated ' + data.files_written.length + ' file(s)!'));
-          if (data.project) {
-            currentRelDir = '';
-            await loadCodeWorkspace(data.project);
-          } else {
-            await loadTree(currentRelDir);
-            await loadGitDiff();
-          }
-        }
-        box.scrollTop = box.scrollHeight;
+        const job = await res.json();
+        showToast('Agent started on ' + model + ' — watching live progress...');
+        await pollCodeJob();
+        if (!activeJobPollTimer) activeJobPollTimer = setInterval(pollCodeJob, 2000);
       } catch (e) {
-        bodyEl.textContent = 'Error: ' + e.message;
-      } finally {
+        showToast('Error: ' + e.message);
         btn.disabled = false;
       }
     }
@@ -990,6 +1031,7 @@ MOBILE_UI_HTML = r"""<!DOCTYPE html>
       loadFleet();
       loadPipelineStatus();
       loadDrafts();
+      pollCodeJob();
     }
 
     refreshAll();

@@ -23,6 +23,7 @@ from .feedback import FeedbackLoop, record_with_tokenmeter
 from .ui import MANIFEST_JSON, MOBILE_UI_HTML
 from .workspace import (
     CodeAgentController,
+    CodeChatJobManager,
     clone_github_repo,
     create_project,
     git_status_and_diff,
@@ -617,6 +618,7 @@ def run_mesh_server(
     code_root.mkdir(parents=True, exist_ok=True)
     pipeline = _PipelineController(ws_root)
     code_agent = CodeAgentController(code_root, mesh_base_url=f"http://127.0.0.1:{port}")
+    code_jobs = CodeChatJobManager(code_root, mesh_base_url=f"http://127.0.0.1:{port}")
 
     class Handler(BaseHTTPRequestHandler):
         def _cors_headers(self) -> None:
@@ -646,6 +648,7 @@ def run_mesh_server(
                 raw = MOBILE_UI_HTML.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -669,6 +672,9 @@ def run_mesh_server(
                 return
             if self.path == "/api/code/status":
                 self._send_json(200, code_agent.status())
+                return
+            if self.path == "/api/code/job":
+                self._send_json(200, code_jobs.snapshot())
                 return
             if self.path.startswith("/api/code/tree"):
                 qs = parse_qs(urlparse(self.path).query)
@@ -762,6 +768,18 @@ def run_mesh_server(
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 ok, msg = clone_github_repo(code_root, str(body.get("github_url") or ""))
                 self._send_json(201 if ok else 400, {"ok": ok, "message": msg})
+                return
+            if self.path == "/api/code/job":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                ok, snap = code_jobs.start(
+                    project=str(body.get("project") or "").strip(),
+                    mode=str(body.get("mode") or "discuss").strip(),
+                    model=str(body.get("model") or "qwen2.5-coder:7b").strip(),
+                    messages=list(body.get("messages") or []),
+                    target_file=str(body.get("target_file") or "").strip(),
+                )
+                self._send_json(202 if ok else 409, snap)
                 return
             if self.path == "/api/code/chat":
                 length = int(self.headers.get("Content-Length", "0"))

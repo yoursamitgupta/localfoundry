@@ -476,3 +476,95 @@ def run_code_chat_turn(
         "fix_rounds": fix_rounds,
         "diff": diff_info,
     }
+
+
+class CodeChatJobManager:
+    """Runs Discuss & Build turns asynchronously with live step progress surviving page reloads."""
+
+    def __init__(self, workspace_dir: Path, mesh_base_url: str = "http://127.0.0.1:8090") -> None:
+        self.workspace_dir = workspace_dir
+        self.mesh_base_url = mesh_base_url.rstrip("/")
+        self._lock = threading.Lock()
+        self._state: dict[str, Any] = {
+            "job_id": None,
+            "running": False,
+            "stage": "Idle",
+            "events": [],
+            "started_ts": None,
+            "elapsed_sec": 0.0,
+            "result": None,
+            "error": "",
+        }
+
+    def _log_event(self, stage: str, detail: str = "") -> None:
+        ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+        line = f"[{ts}] {stage}" + (f" — {detail}" if detail else "")
+        with self._lock:
+            self._state["stage"] = stage
+            self._state["events"] = (self._state["events"] + [line])[-20:]
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            snap = dict(self._state)
+            if snap["running"] and snap["started_ts"]:
+                snap["elapsed_sec"] = round(time.time() - snap["started_ts"], 1)
+            return snap
+
+    def start(
+        self,
+        *,
+        project: str,
+        mode: str,
+        model: str,
+        messages: list[dict[str, str]],
+        target_file: str = "",
+    ) -> tuple[bool, dict[str, Any]]:
+        with self._lock:
+            if self._state["running"]:
+                return False, self.snapshot()
+            job_id = f"job-{int(time.time())}"
+            self._state = {
+                "job_id": job_id,
+                "running": True,
+                "stage": f"Queued ({mode.upper()}) on {model}",
+                "events": [f"[{datetime.now(timezone.utc).strftime('%H:%M:%S')}] Started {mode.upper()} job on {model}"],
+                "started_ts": time.time(),
+                "elapsed_sec": 0.0,
+                "result": None,
+                "error": "",
+            }
+
+        def _worker() -> None:
+            try:
+                self._log_event("Generating with " + model, "waiting for local NUC/Mac inference...")
+                res = run_code_chat_turn(
+                    self.workspace_dir,
+                    project=project,
+                    mode=mode,
+                    model=model,
+                    messages=messages,
+                    target_file=target_file,
+                    mesh_base_url=self.mesh_base_url,
+                )
+                if res.get("created_project"):
+                    self._log_event("Created project", res.get("project", ""))
+                if res.get("files_written"):
+                    self._log_event("Wrote files", ", ".join(res["files_written"]))
+                tr = res.get("test_result")
+                if tr and "No recognized test runner" not in tr.get("output", ""):
+                    status = "PASS" if tr.get("ok") else "FAIL"
+                    self._log_event(f"Tests {status}", f"auto-fix rounds: {res.get('fix_rounds', 0)}")
+                self._log_event("Completed", f"via {res.get('node', 'mesh')}")
+                with self._lock:
+                    self._state["result"] = res
+                    self._state["elapsed_sec"] = round(time.time() - (self._state["started_ts"] or time.time()), 1)
+            except Exception as exc:  # noqa: BLE001
+                self._log_event("Failed", str(exc))
+                with self._lock:
+                    self._state["error"] = str(exc)
+            finally:
+                with self._lock:
+                    self._state["running"] = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True, self.snapshot()

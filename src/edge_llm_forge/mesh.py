@@ -26,6 +26,8 @@ from .distributor import classify_intent, distribute_and_combine, select_best_no
 from .feedback import FeedbackLoop, record_with_tokenmeter
 from .history import HistoryStore
 from .ui import MANIFEST_JSON, MOBILE_UI_HTML
+from .distiller import distill_last_user_message, distill_prompt
+from .memory import UserMemoryStore, ensure_system_persona
 from .vce import ShadowMemoryWorker, VirtualContextEngine
 from .workspace import (
     CodeAgentController,
@@ -792,6 +794,7 @@ def run_mesh_server(
     code_root = (projects_dir or (Path.home() / "projects")).expanduser()
     code_root.mkdir(parents=True, exist_ok=True)
     history = HistoryStore(Path.cwd() / "data" / "history.db")
+    memory_store = UserMemoryStore(Path.cwd() / "data" / "memory.db")
     shadow_worker = ShadowMemoryWorker(mesh_base_url=f"http://127.0.0.1:{port}")
     vce = VirtualContextEngine(max_input_tokens=6144, shadow_worker=shadow_worker)
     pipeline = _PipelineController(ws_root)
@@ -801,8 +804,11 @@ def run_mesh_server(
     class Handler(BaseHTTPRequestHandler):
         def _cors_headers(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, x-forge-tier")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Authorization, Content-Type, x-forge-tier, x-forge-vce, x-forge-distill, x-forge-persona, x-forge-session",
+            )
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 
         def _send_json(self, code: int, payload: Any, extra_headers: dict[str, str] | None = None) -> None:
             raw = json.dumps(payload).encode("utf-8")
@@ -815,6 +821,17 @@ def run_mesh_server(
                     self.send_header(k, v)
             self.end_headers()
             self.wfile.write(raw)
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            if self.path.startswith("/api/memory/"):
+                raw_id = self.path.rsplit("/", 1)[-1]
+                try:
+                    deleted = memory_store.delete_memory(int(raw_id))
+                    self._send_json(200, {"ok": True, "deleted": deleted})
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid memory id"})
+                return
+            self._send_json(404, {"error": "Not found"})
 
         def do_OPTIONS(self) -> None:  # noqa: N802
             self.send_response(204)
@@ -838,6 +855,9 @@ def run_mesh_server(
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+                return
+            if self.path == "/api/memory":
+                self._send_json(200, {"ok": True, "memories": memory_store.list_memories()})
                 return
             if self.path == "/api/drafts":
                 self._send_json(200, {"drafts": _list_recent_drafts(router.workspace_dir)})
@@ -1053,6 +1073,24 @@ def run_mesh_server(
                 except Exception as exc:  # noqa: BLE001
                     self._send_json(502, {"ok": False, "error": str(exc)})
                 return
+            if self.path == "/api/memory":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                fact = str(body.get("fact") or "").strip()
+                category = str(body.get("category") or "general").strip()
+                if not fact:
+                    self._send_json(400, {"ok": False, "error": "fact is required"})
+                    return
+                item = memory_store.add_memory(fact, category=category)
+                self._send_json(200, {"ok": True, "memory": item})
+                return
+            if self.path == "/api/distill":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                prompt = str(body.get("prompt") or "")
+                res = distill_prompt(prompt)
+                self._send_json(200, {"ok": True, **res.to_dict()})
+                return
             if self.path not in {"/v1/chat/completions", "/chat/completions"}:
                 self._send_json(404, {"error": "Not found"})
                 return
@@ -1061,16 +1099,60 @@ def run_mesh_server(
             tier = self.headers.get("x-forge-tier")
             session_id = self.headers.get("x-forge-session") or "default"
 
-            # Apply Virtual Context Engine (VCE) unless explicitly disabled
+            # 1. Incoming Bulky Prompt Distiller (Stage 1 deterministic + optional Stage 2 fast semantic)
             vce_headers: dict[str, str] = {}
+            distill_mode = self.headers.get("x-forge-distill", "auto").lower()
+            if distill_mode != "off" and isinstance(body.get("messages"), list):
+                def _fast_semantic_compress(bulky_text: str) -> str:
+                    comp_body = {
+                        "model": "auto",
+                        "temperature": 0.1,
+                        "max_tokens": 220,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "Compress the user's bulky prompt into a tight, high-signal brief "
+                                    "(Goal, Key Facts/Constraints, Exact Question). Preserve all numbers, "
+                                    "URLs, file names, and technical terms verbatim. Output only the brief."
+                                ),
+                            },
+                            {"role": "user", "content": bulky_text[:6000]},
+                        ],
+                    }
+                    comp_resp, _, _ = router.route_chat(comp_body, preferred_tier="fast")
+                    return str(comp_resp.get("choices", [{}])[0].get("message", {}).get("content", "")).strip()
+
+                d_msgs, dstats = distill_last_user_message(
+                    body["messages"],
+                    semantic_fn=_fast_semantic_compress if distill_mode in {"auto", "semantic"} else None,
+                )
+                body["messages"] = d_msgs
+                vce_headers.update({
+                    "x-forge-distill-raw-tokens": str(dstats.original_tokens),
+                    "x-forge-distill-final-tokens": str(dstats.distilled_tokens),
+                    "x-forge-distill-saved-tokens": str(dstats.saved_tokens),
+                    "x-forge-distill-stage": dstats.stage,
+                })
+
+            # 2. Gemini-style Adaptive Persona + Persistent Cross-Chat Memory
+            if self.headers.get("x-forge-persona", "on").lower() != "off" and isinstance(body.get("messages"), list):
+                persona_mode = "deep" if tier in {"reasoning", "mac"} else ("code" if tier == "code" else "balanced")
+                body["messages"] = ensure_system_persona(
+                    body["messages"],
+                    memory_store.list_memories(limit=15),
+                    mode=persona_mode,
+                )
+
+            # 3. Apply Virtual Context Engine (VCE) unless explicitly disabled
             if self.headers.get("x-forge-vce", "on").lower() != "off" and isinstance(body.get("messages"), list):
                 opt_msgs, vstats = vce.optimize(body["messages"], session_id=session_id)
                 body["messages"] = opt_msgs
-                vce_headers = {
+                vce_headers.update({
                     "x-forge-vce-raw-tokens": str(vstats.raw_tokens),
                     "x-forge-vce-final-tokens": str(vstats.final_tokens),
                     "x-forge-vce-saved-tokens": str(vstats.saved_tokens),
-                }
+                })
 
             if body.get("stream"):
                 try:
